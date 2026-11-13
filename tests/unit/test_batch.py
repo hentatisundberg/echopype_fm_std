@@ -1,6 +1,76 @@
+import os
+import signal
+import time
 from pathlib import Path
 
+import pytest
+
 from echopype_fm_std import batch
+
+
+def _sleep_worker(seconds: float) -> int:
+    time.sleep(seconds)
+    return os.getpid()
+
+
+def _raise_worker() -> None:
+    raise RuntimeError("worker failed")
+
+
+def _wait_for_worker_exit(pid: int) -> None:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    pytest.fail(f"worker {pid} is still alive")
+
+
+def test_managed_process_pool_reaps_workers_after_normal_completion():
+    with batch._ManagedProcessPool(workers=1, shutdown_timeout=1) as pool:
+        future = pool.submit(_sleep_worker, 0)
+        worker_pid = future.result()
+
+    _wait_for_worker_exit(worker_pid)
+
+
+def test_managed_process_pool_reaps_workers_after_worker_failure():
+    with pytest.raises(RuntimeError, match="worker failed"):
+        with batch._ManagedProcessPool(workers=1, shutdown_timeout=1) as pool:
+            pool.submit(_raise_worker).result()
+
+
+def test_managed_process_pool_reaps_workers_after_keyboard_interrupt():
+    with pytest.raises(KeyboardInterrupt):
+        with batch._ManagedProcessPool(workers=1, shutdown_timeout=1) as pool:
+            pool.submit(_sleep_worker, 10)
+            os.kill(os.getpid(), signal.SIGINT)
+
+
+def test_managed_process_pool_reaps_workers_after_sigterm():
+    with pytest.raises(batch._PipelineShutdown, match="SIGTERM"):
+        with batch._ManagedProcessPool(workers=1, shutdown_timeout=1) as pool:
+            pool.submit(_sleep_worker, 10)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+
+def test_managed_process_pool_reaps_workers_after_timeout():
+    with pytest.raises(TimeoutError):
+        with batch._ManagedProcessPool(workers=1, shutdown_timeout=1) as pool:
+            pool.submit(_sleep_worker, 10).result(timeout=0.05)
+            raise TimeoutError("task timed out")
+
+
+def test_sequential_managed_process_pool_runs_do_not_accumulate_workers():
+    worker_pids = []
+    for _ in range(2):
+        with batch._ManagedProcessPool(workers=1, shutdown_timeout=1) as pool:
+            worker_pids.append(pool.submit(_sleep_worker, 0).result())
+
+    for worker_pid in worker_pids:
+        _wait_for_worker_exit(worker_pid)
 
 
 def test_run_folder_resumes_only_matching_config(tmp_path, monkeypatch):

@@ -3,10 +3,13 @@ from __future__ import annotations
 import fcntl
 import multiprocessing
 import secrets
-from concurrent.futures import ProcessPoolExecutor, as_completed
+import signal
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
 from shutil import copy2
+from threading import current_thread, main_thread
+from time import monotonic, sleep
 from typing import Any, Iterator
 
 from .config import load_config
@@ -24,6 +27,88 @@ _BATCH_RUN_WORDS = (
     "pebble",
     "raven",
 )
+_DEFAULT_SHUTDOWN_TIMEOUT = 30.0
+
+
+class _ManagedProcessPool:
+    """Own a process pool and forcefully reap only its worker processes."""
+
+    def __init__(self, workers: int, shutdown_timeout: float) -> None:
+        if shutdown_timeout <= 0:
+            raise ValueError("shutdown_timeout must be greater than zero.")
+        self._shutdown_timeout = shutdown_timeout
+        self._executor = ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            max_tasks_per_child=1,
+        )
+        self._previous_handlers: dict[int, Any] = {}
+        self._shutting_down = False
+
+    def __enter__(self) -> "_ManagedProcessPool":
+        if current_thread() is main_thread() and signal.getsignal(signal.SIGINT) is not None:
+            self._previous_handlers[signal.SIGINT] = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, self._handle_sigint)
+        if current_thread() is main_thread() and signal.getsignal(signal.SIGTERM) is not None:
+            self._previous_handlers[signal.SIGTERM] = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, self._handle_sigterm)
+        return self
+
+    def submit(self, *args: Any, **kwargs: Any):
+        return self._executor.submit(*args, **kwargs)
+
+    def _handle_sigint(self, signum: int, frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    def _handle_sigterm(self, signum: int, frame: Any) -> None:
+        raise _PipelineShutdown("Pipeline received SIGTERM.")
+
+    def _owned_processes(self) -> list[multiprocessing.Process]:
+        processes = getattr(self._executor, "_processes", {})
+        return list(processes.values())
+
+    def _restore_signal_handlers(self) -> None:
+        for signum, handler in self._previous_handlers.items():
+            signal.signal(signum, handler)
+        self._previous_handlers.clear()
+
+    def _shutdown(self, graceful: bool) -> None:
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        owned_processes = self._owned_processes()
+        deadline = monotonic() + self._shutdown_timeout
+        while any(process.is_alive() for process in owned_processes) and monotonic() < deadline:
+            sleep(0.05)
+        owned_processes.extend(
+            process
+            for process in self._owned_processes()
+            if process not in owned_processes
+        )
+        live_processes = [process for process in owned_processes if process.is_alive()]
+        for process in live_processes:
+            process.terminate()
+        deadline = monotonic() + self._shutdown_timeout
+        while any(process.is_alive() for process in live_processes) and monotonic() < deadline:
+            sleep(0.05)
+        for process in live_processes:
+            if process.is_alive():
+                process.kill()
+            process.join()
+        self._executor.shutdown(wait=True, cancel_futures=not graceful)
+        for process in owned_processes:
+            if not process.is_alive():
+                process.join()
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        try:
+            self._shutdown(graceful=exc_type is None)
+        finally:
+            self._restore_signal_handlers()
+
+
+class _PipelineShutdown(RuntimeError):
+    """Raised by the SIGTERM handler so the pool context can reap workers."""
 
 
 def _create_batch_output_directory(
@@ -147,6 +232,8 @@ def run_folder(
     continue_on_error: bool = False,
     output_path: str | Path | None = None,
     workers: int = 1,
+    task_timeout: float | None = None,
+    shutdown_timeout: float = _DEFAULT_SHUTDOWN_TIMEOUT,
 ) -> list[dict[str, Any]]:
     """Run the pipeline for every unprocessed matching RAW file.
 
@@ -157,6 +244,8 @@ def run_folder(
     """
     if workers < 1:
         raise ValueError("workers must be at least 1.")
+    if task_timeout is not None and task_timeout <= 0:
+        raise ValueError("task_timeout must be greater than zero.")
     raw_paths = sorted(Path(raw_directory).glob(pattern))
     if not raw_paths:
         raise FileNotFoundError(
@@ -215,10 +304,17 @@ def run_folder(
             except Exception as exc:
                 record_failure(raw_path, exc)
     else:
-        context = multiprocessing.get_context("spawn")
-        with ProcessPoolExecutor(max_workers=workers, mp_context=context) as executor:
-            futures = {
-                executor.submit(
+        pool_workers = min(workers, len(pending_paths))
+        with _ManagedProcessPool(pool_workers, shutdown_timeout) as executor:
+            futures: dict[Any, tuple[Path, float]] = {}
+            pending_iterator = iter(pending_paths)
+
+            def submit_next() -> None:
+                try:
+                    raw_path = next(pending_iterator)
+                except StopIteration:
+                    return
+                future = executor.submit(
                     _run_pipeline_worker,
                     raw_path,
                     navigation_db,
@@ -226,16 +322,54 @@ def run_folder(
                     platform,
                     output_path,
                     batch_output_directory,
-                ): raw_path
-                for raw_path in pending_paths
-            }
-            completed: dict[Path, dict[str, Any]] = {}
-            for future in as_completed(futures):
-                raw_path = futures[future]
-                try:
-                    completed[raw_path] = future.result()
-                except Exception as exc:
-                    record_failure(raw_path, exc)
+                )
+                futures[future] = (raw_path, monotonic())
+
+            for _ in range(pool_workers):
+                submit_next()
+
+            completed = {}
+            while futures:
+                wait_timeout = 0.5
+                if task_timeout is not None:
+                    now = monotonic()
+                    wait_timeout = min(
+                        wait_timeout,
+                        max(
+                            0.0,
+                            task_timeout
+                            - min(now - started for _, started in futures.values()),
+                        ),
+                    )
+                done, _ = wait(
+                    futures,
+                    timeout=wait_timeout,
+                    return_when=FIRST_COMPLETED,
+                )
+                now = monotonic()
+                if not done:
+                    if task_timeout is not None:
+                        timed_out = next(
+                            (
+                                (future, raw_path)
+                                for future, (raw_path, started) in futures.items()
+                                if now - started > task_timeout
+                            ),
+                            None,
+                        )
+                        if timed_out is not None:
+                            _, raw_path = timed_out
+                            raise TimeoutError(
+                                f"Processing {raw_path} exceeded task_timeout={task_timeout}s."
+                            )
+                    continue
+                for future in done:
+                    raw_path, _ = futures.pop(future)
+                    try:
+                        completed[raw_path] = future.result()
+                    except Exception as exc:
+                        record_failure(raw_path, exc)
+                    submit_next()
             results.extend(
                 completed[raw_path] for raw_path in pending_paths if raw_path in completed
             )

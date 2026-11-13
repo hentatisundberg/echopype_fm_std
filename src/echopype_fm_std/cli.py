@@ -43,6 +43,17 @@ def _parser() -> argparse.ArgumentParser:
         default=1,
         help="Number of RAW files to process concurrently (default: 1)",
     )
+    folder.add_argument(
+        "--task-timeout",
+        type=float,
+        help="Maximum seconds allowed for one RAW file (default: unlimited)",
+    )
+    folder.add_argument(
+        "--shutdown-timeout",
+        type=float,
+        default=30.0,
+        help="Seconds to wait before escalating worker shutdown (default: 30)",
+    )
     folder.add_argument("--continue-on-error", action="store_true")
 
     platforms = sub.add_parser("nav-platforms", help="List platform names in a navigation database")
@@ -86,6 +97,8 @@ def main() -> None:
             continue_on_error=args.continue_on_error,
             output_path=args.output_dir,
             workers=args.workers,
+            task_timeout=args.task_timeout,
+            shutdown_timeout=args.shutdown_timeout,
         )
         if not results:
             print("No files were processed.")
