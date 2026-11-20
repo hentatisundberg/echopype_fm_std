@@ -209,6 +209,65 @@ The supplied configuration uses:
 - `input.transducer_depth_m` to convert acoustic range to depth below the
   sea surface for integration and target products.
 
+### YOLO instance-segmentation boundaries
+
+The pipeline can replace both the bottom and surface/turbidity detectors with
+a YOLO instance-segmentation model:
+
+```yaml
+segmentation:
+  enabled: true
+  model_path: models/echogram_segmentation.pt
+  device: cpu
+  conf: 0.25
+  iou: 0.45
+  retina_masks: true
+  minimum_mask_pixels: 20
+  rolling_ping_window: 1
+  class_names:
+    seafloor: seafloor
+    surface_turbidity: surface_turbidity
+    near_field: near_field
+```
+
+Install the optional inference dependency with:
+
+```bash
+python -m pip install -e ".[segmentation]"
+```
+
+The model must be trained on images corresponding to `raw_clean` exports from
+this pipeline. For every RAW file, the pipeline first writes the unmasked
+echogram to `output/images/raw_clean/<raw-stem>_raw_clean.png`, runs the model
+on that exact image, and converts the returned masks to physical per-ping
+range values:
+
+- `seafloor` uses the shallowest/top edge of each seafloor mask;
+- `surface_turbidity` uses the shallowest/top edge of each turbidity mask;
+- `near_field` uses the deepest/bottom edge of the near-field mask;
+- the final surface boundary is the deeper of the surface-turbidity and
+  near-field boundaries;
+- the bottom boundary is the selected seafloor edge.
+
+Multiple model instances of one class are supported during inference:
+seafloor and surface-turbidity instances use their shallowest per-ping edge,
+while near-field instances use their deepest edge. `rolling_ping_window`
+applies an optional median to each extracted boundary. The class names in
+`class_names` must match the names or labels exposed by the trained model.
+
+When `segmentation.enabled` is false, the existing threshold and Echopype
+detectors remain in use and `model_path` is not required. The segmentation
+switch replaces all bottom/surface detections for a run; it does not silently
+fall back to the classic detectors when the model or one of its classes is
+missing. A file with no valid detections for a class receives `NaN` boundary
+values for the affected pings, preserving the existing downstream
+missing-boundary behavior.
+
+Wave instances are currently converted to a single per-ping surface boundary
+by selecting the shallowest edge across instances. Merging separate wave
+instances into one continuous straight line is a later enhancement and is not
+performed by this stage.
+
 For data with strong schools, the legacy fast Sailor detector from
 [`echoedge2/lib/find_bottom.py`](https://github.com/hentatisundberg/echoedge2/blob/main/lib/find_bottom.py)
 can be selected without changing the later masking or analysis stages:

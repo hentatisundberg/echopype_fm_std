@@ -82,6 +82,50 @@ def export_boundary_line(
     values.to_csv(Path(output_path), index=False)
 
 
+def export_raw_clean_echogram(
+    sv: xr.Dataset,
+    output_path: str | Path,
+) -> None:
+    """Export the exact unmasked echogram image used for model training/inference."""
+    import matplotlib.pyplot as plt
+
+    if "Sv" not in sv or "echo_range" not in sv:
+        raise ValueError("Sv dataset must contain 'Sv' and 'echo_range'.")
+    echo = sv["Sv"].isel(channel=0) if "channel" in sv["Sv"].dims else sv["Sv"]
+    echo = echo.transpose("range_sample", "ping_time").load()
+    ranges = sv["echo_range"]
+    if "channel" in ranges.dims:
+        ranges = ranges.isel(channel=0)
+    ranges = ranges.transpose("range_sample", "ping_time").load()
+
+    depth_span = float(ranges.max() - ranges.min())
+    time_span = float(
+        (sv["ping_time"].values[-1] - sv["ping_time"].values[0])
+        / np.timedelta64(1, "s")
+    )
+    pixels_per_m = 8.0
+    pixels_per_second = 8.0
+    width = max(2.0, time_span * pixels_per_second / 180.0)
+    height = max(2.0, depth_span * pixels_per_m / 180.0)
+
+    figure, axis = plt.subplots(figsize=(width, height), dpi=180)
+    axis.pcolormesh(
+        sv["ping_time"].values,
+        ranges.values,
+        echo.values,
+        shading="auto",
+        cmap="viridis",
+        vmin=-90,
+        vmax=-30,
+    )
+    axis.set_xlim(sv["ping_time"].values[0], sv["ping_time"].values[-1])
+    axis.set_ylim(float(ranges.max()), float(ranges.min()))
+    axis.axis("off")
+    figure.subplots_adjust(0, 0, 1, 1)
+    figure.savefig(Path(output_path), dpi=180, pad_inches=0)
+    plt.close(figure)
+
+
 def export_mask_echogram(
     sv: xr.Dataset,
     surface_range: xr.DataArray,

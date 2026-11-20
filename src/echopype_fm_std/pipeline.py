@@ -11,12 +11,14 @@ import echopype as ep
 
 from .bottom import blackwell_optimized, detect_bottom, legacy_bottom
 from .config import calibration_kwargs, load_config
+from .image_segmentation import detect_segmentation_boundaries
 from .integration import export_integration_csv, integrate_echoes
 from .io import get_beam_group, open_raw
 from .masks import (
     export_boundary_line,
     export_boundary_summary,
     export_mask_echogram,
+    export_raw_clean_echogram,
     summarize_boundaries,
 )
 from .navigation import add_navigation_to_echodata, align_navigation, read_navigation
@@ -97,45 +99,6 @@ def run_pipeline(
                 encode_mode=input_cfg["encoding_mode"],
                 **calibration_kwargs(cfg),
             )
-        bottom_cfg = cfg["bottom"]
-        bottom_method = bottom_cfg.get("method", "blackwell")
-        bottom_dataset = sv
-        if bottom_method == "blackwell":
-            with _timed_stage("bottom_input_preparation", timings):
-                bottom_dataset = ep.consolidate.add_splitbeam_angle(
-                    sv,
-                    ed,
-                    waveform_mode=input_cfg["waveform_mode"],
-                    encode_mode=input_cfg["encoding_mode"],
-                    pulse_compression=True,
-                    to_disk=False,
-                )
-        result["sv"] = sv
-        with _timed_stage("bottom_detection", timings):
-            if bottom_method == "blackwell":
-                result["bottom"] = blackwell_optimized(
-                    bottom_dataset,
-                    params=bottom_cfg.get("params", {}),
-                )
-            elif bottom_method in {"legacy", "echoedge"}:
-                result["bottom"] = legacy_bottom(
-                    sv,
-                    params=bottom_cfg.get("params", {}),
-                )
-            else:
-                result["bottom"] = detect_bottom(
-                    bottom_dataset,
-                    method=bottom_method,
-                    params=bottom_cfg.get("params", {}),
-                )
-        result["stages_completed"].append("bottom_detection")
-        with _timed_stage("surface_detection", timings):
-            result["surface"] = detect_surface(
-                sv,
-                method=cfg["surface"].get("method", "threshold"),
-                params=cfg["surface"],
-            )
-        result["stages_completed"].append("surface_detection")
         integration_cfg = cfg.get("echo_integration", {})
         output_cfg = cfg.get("output", {})
         if output_directory is not None:
@@ -179,6 +142,75 @@ def run_pipeline(
             boundary_lines_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
+
+        segmentation_cfg = cfg.get("segmentation", {})
+        raw_clean_image_path = raw_images_dir / f"{raw_path.stem}_raw_clean.png"
+        segmentation_boundaries = None
+        if segmentation_cfg.get("enabled", False):
+            if not segmentation_cfg.get("model_path"):
+                raise ValueError(
+                    "segmentation.model_path is required when segmentation.enabled is true"
+                )
+            with _timed_stage("model_echogram_export", timings):
+                export_raw_clean_echogram(sv, raw_clean_image_path)
+            with _timed_stage("image_segmentation", timings):
+                segmentation_boundaries = detect_segmentation_boundaries(
+                    sv,
+                    raw_clean_image_path,
+                    model_path=segmentation_cfg["model_path"],
+                    params=segmentation_cfg,
+                )
+            result["segmentation_boundaries"] = segmentation_boundaries
+            result["segmentation_model"] = str(segmentation_cfg["model_path"])
+            result["segmentation_classes"] = {
+                str(key): str(value)
+                for key, value in dict(segmentation_cfg.get("class_names", {})).items()
+            }
+
+        bottom_cfg = cfg["bottom"]
+        bottom_method = bottom_cfg.get("method", "blackwell")
+        bottom_dataset = sv
+        if bottom_method == "blackwell" and segmentation_boundaries is None:
+            with _timed_stage("bottom_input_preparation", timings):
+                bottom_dataset = ep.consolidate.add_splitbeam_angle(
+                    sv,
+                    ed,
+                    waveform_mode=input_cfg["waveform_mode"],
+                    encode_mode=input_cfg["encoding_mode"],
+                    pulse_compression=True,
+                    to_disk=False,
+                )
+        result["sv"] = sv
+        with _timed_stage("bottom_detection", timings):
+            if segmentation_boundaries is not None:
+                result["bottom"] = segmentation_boundaries["bottom"]
+            elif bottom_method == "blackwell":
+                result["bottom"] = blackwell_optimized(
+                    bottom_dataset,
+                    params=bottom_cfg.get("params", {}),
+                )
+            elif bottom_method in {"legacy", "echoedge"}:
+                result["bottom"] = legacy_bottom(
+                    sv,
+                    params=bottom_cfg.get("params", {}),
+                )
+            else:
+                result["bottom"] = detect_bottom(
+                    bottom_dataset,
+                    method=bottom_method,
+                    params=bottom_cfg.get("params", {}),
+                )
+        result["stages_completed"].append("bottom_detection")
+        with _timed_stage("surface_detection", timings):
+            if segmentation_boundaries is not None:
+                result["surface"] = segmentation_boundaries["surface"]
+            else:
+                result["surface"] = detect_surface(
+                    sv,
+                    method=cfg["surface"].get("method", "threshold"),
+                    params=cfg["surface"],
+                )
+        result["stages_completed"].append("surface_detection")
         surface_line_path = boundary_lines_dir / f"{raw_path.stem}_surface.csv"
         bottom_line_path = boundary_lines_dir / f"{raw_path.stem}_bottom.csv"
         export_boundary_line(
