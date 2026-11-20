@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import gc
 import multiprocessing
 import secrets
 import signal
@@ -77,6 +78,12 @@ class _ManagedProcessPool:
             return
         self._shutting_down = True
         owned_processes = self._owned_processes()
+        if graceful:
+            self._executor.shutdown(wait=True, cancel_futures=False)
+            for process in owned_processes:
+                process.join()
+            return
+
         deadline = monotonic() + self._shutdown_timeout
         while any(process.is_alive() for process in owned_processes) and monotonic() < deadline:
             sleep(0.05)
@@ -198,28 +205,31 @@ def _run_pipeline_worker(
     output_path: str | Path | None,
     output_directory: str | Path,
 ) -> dict[str, Any]:
-    result = run_pipeline(
-        raw_path=raw_path,
-        navigation_db=navigation_db,
-        config_path=config_path,
-        platform=platform,
-        output_path=output_path,
-        output_directory=output_directory,
-    )
-    beam_group = result.get("beam_group")
-    source_file = (
-        beam_group.attrs.get("source_file", str(raw_path))
-        if beam_group is not None
-        else str(raw_path)
-    )
-    return {
-        "raw_path": raw_path,
-        "source_file": source_file,
-        "stages_completed": result["stages_completed"],
-        "stages_pending": result.get("stages_pending", []),
-        "run_name": result.get("run_name"),
-        "output_directory": result.get("output_directory"),
-    }
+    try:
+        result = run_pipeline(
+            raw_path=raw_path,
+            navigation_db=navigation_db,
+            config_path=config_path,
+            platform=platform,
+            output_path=output_path,
+            output_directory=output_directory,
+        )
+        beam_group = result.get("beam_group")
+        source_file = (
+            beam_group.attrs.get("source_file", str(raw_path))
+            if beam_group is not None
+            else str(raw_path)
+        )
+        return {
+            "raw_path": raw_path,
+            "source_file": source_file,
+            "stages_completed": result["stages_completed"],
+            "stages_pending": result.get("stages_pending", []),
+            "run_name": result.get("run_name"),
+            "output_directory": result.get("output_directory"),
+        }
+    finally:
+        gc.collect()
 
 
 def run_folder(

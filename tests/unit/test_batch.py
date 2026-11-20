@@ -36,6 +36,38 @@ def test_managed_process_pool_reaps_workers_after_normal_completion():
     _wait_for_worker_exit(worker_pid)
 
 
+def test_run_pipeline_worker_returns_no_large_pipeline_objects(monkeypatch, tmp_path):
+    class _BeamGroup:
+        attrs = {"source_file": "source.raw"}
+
+    marker = object()
+
+    def fake_run_pipeline(**kwargs):
+        return {
+            "beam_group": _BeamGroup(),
+            "echo_data": marker,
+            "sv": marker,
+            "bottom": marker,
+            "stages_completed": ["read_raw"],
+        }
+
+    monkeypatch.setattr(batch, "run_pipeline", fake_run_pipeline)
+
+    result = batch._run_pipeline_worker(
+        tmp_path / "sample.raw",
+        tmp_path / "navigation.db",
+        tmp_path / "config.yaml",
+        "TEST",
+        tmp_path / "output",
+        tmp_path / "run",
+    )
+
+    assert "echo_data" not in result
+    assert "sv" not in result
+    assert "bottom" not in result
+    assert result["source_file"] == "source.raw"
+
+
 def test_managed_process_pool_reaps_workers_after_worker_failure():
     with pytest.raises(RuntimeError, match="worker failed"):
         with batch._ManagedProcessPool(workers=1, shutdown_timeout=1) as pool:
@@ -102,7 +134,13 @@ def test_run_folder_resumes_only_matching_config(tmp_path, monkeypatch):
     def fake_run_pipeline(**kwargs):
         calls.append(kwargs["raw_path"])
         call_kwargs.append(kwargs)
-        return {"raw_path": kwargs["raw_path"], "stages_completed": []}
+        return {
+            "raw_path": kwargs["raw_path"],
+            "stages_completed": [],
+            "echo_data": object(),
+            "sv": object(),
+            "bottom": object(),
+        }
 
     monkeypatch.setattr(batch, "run_pipeline", fake_run_pipeline)
 

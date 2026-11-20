@@ -339,11 +339,11 @@ cp ../echoedge2/metadatabase/sailbuoy_metadatabase.db data/sailbuoy_m
 etadatabase.db
 
 echopype-fm run-folder \
-  --raw-dir ../../../../../mnt/BSP_NAS2/Acoustics/SLU_Sailor1/Raw_data/2024 \
+  --raw-dir ../../../../../mnt/BSP_NAS2/Acoustics/SLU_Sailor1/Raw_data/2026 \
   --navigation-db data/sailbuoy_metadatabase.db \
   --platform SAILOR1 \
-  --config config/default.yaml \
-  --output-dir ../../../../../mnt/BSP_NAS2_work/Acoustics_output_data/EchopypeV2/SLU_Sailor1/2024 \
+  --config config/default4.yaml \
+  --output-dir ../../../../../mnt/BSP_NAS2_work/Acoustics_output_data/SLU_Sailor1/2026 \
   --continue-on-error
 ```
 
@@ -351,7 +351,7 @@ echopype-fm run-folder \
 # First step parallellism 
 # P2 means 2 workers 
 
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 /home/jonas/Documents/vscode/echopype_fm_std/.venv/bin/echopype-fm run-folder   --raw-dir ../../../../../mnt/BSP_NAS2/Acoustics/SLU_Sailor1/Raw_data/2026   --navigation-db data/sailbuoy_metadatabase.db   --platform SAILOR1   --config config/default3.yaml   --output-dir ../../../../../mnt/BSP_NAS2_work/Acoustics_output_data/SLU_Sailor1/2026   --workers 8   --continue-on-error
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 /home/jonas/Documents/vscode/echopype_fm_std/.venv/bin/echopype-fm run-folder   --raw-dir ../../../../../mnt/BSP_NAS2/Acoustics/SLU_Sailor1/Raw_data/2026   --navigation-db data/sailbuoy_metadatabase.db   --platform SAILOR1   --config config/default4.yaml   --output-dir ../../../../../mnt/BSP_NAS2_work/Acoustics_output_data/SLU_Sailor1/2026   --workers 4   --continue-on-error
 
 
 Use `--workers N` to process up to `N` independent RAW files concurrently
@@ -386,6 +386,11 @@ individual RAW-file processing; the default is unlimited. For example:
 ```bash
 echopype-fm run-folder ... --workers 2 --task-timeout 3600 --shutdown-timeout 60
 ```
+
+The runner now keeps only a compact completion record for serial and parallel
+batches. Echopype/xarray objects are not retained in the list of successful
+files, and garbage collection runs after each RAW file. This prevents RSS and
+swap-file state from growing with the number of completed files in serial mode.
 
 The folder runner keeps only a compact completion summary for each file; the
 large in-memory Echopype and xarray datasets are released after that file
