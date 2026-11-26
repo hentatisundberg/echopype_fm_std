@@ -11,12 +11,14 @@ import echopype as ep
 
 from .bottom import blackwell_optimized, detect_bottom, legacy_bottom
 from .config import calibration_kwargs, load_config
+from .image_segmentation import detect_segmentation_boundaries
 from .integration import export_integration_csv, integrate_echoes
 from .io import get_beam_group, open_raw
 from .masks import (
     export_boundary_line,
     export_boundary_summary,
     export_mask_echogram,
+    export_raw_clean_echogram,
     summarize_boundaries,
 )
 from .navigation import add_navigation_to_echodata, align_navigation, read_navigation

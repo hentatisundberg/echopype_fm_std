@@ -26,6 +26,9 @@ dev = [
     "pytest>=8",
     "ruff>=0.6",
 ]
+segmentation = [
+    "ultralytics>=8.3",
+]
 
 [project.scripts]
 echopype-fm = "echopype_fm_std.cli:main"
