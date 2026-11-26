@@ -7,9 +7,8 @@ The full pipeline is:
 1. read one EK80 `.raw` file;
 2. align geographic position from a SQLite tracking database, filtered by `platform`;
 3. calibrate the acoustic data to `Sv`;
-4. calculate the bottom boundary, including the configured Blackwell
-   conditioning and refinement;
-5. detect the surface/turbidity boundary;
+4. segment seafloor and surface/turbidity boundaries with the configured YOLO
+   semantic-segmentation model;
 6. mask the water column to the surface-to-bottom envelope;
 7. calculate distance/depth-binned NASC echo integration;
 8. export the boundary summary and mask echograms;
@@ -20,11 +19,28 @@ Echo integration and single-target detection are controlled independently in
 `config/default.yaml`. Integration is enabled by default; single-target
 detection is also enabled by default in the supplied configuration.
 
+The default configuration expects the semantic checkpoint at
+`../../vscode/echogram_clustering/data/al/runs/round_05/weights/best.pt`,
+relative to the working directory. Update `segmentation.model_path` if the
+weights are elsewhere. Inference uses the same axes-free, physically scaled
+Viridis `Sv` rendering as the `raw_clean` output (−90 to −30 dB by default),
+then tiles the rendered image at 2048 pixels with 128-pixel overlap. This
+keeps inference geometry consistent with the training rasters; predicted
+classes are mapped back to each ping and range sample. The seafloor line is
+the shallowest predicted seafloor pixel per ping; the surface line is the
+deepest predicted surface-turbidity pixel. Pings without a surface detection
+use `segmentation.fallback_surface_range_m` (1.25 m by default); missing
+seafloor detections remain NaN. Tile size, overlap, image scale, channel,
+inference size, and device can be adjusted in the same section.
+
 The repository intentionally keeps project-specific code in `src/echopype_fm_std/` rather than modifying Echopype itself. Experimental FM single-target functionality from Echopype PR #1588 should be accessed through adapters in this repository, so the rest of the pipeline does not depend on an unstable upstream API.
 
 ## Environment
 
-Echopype 0.11.1 requires Python >=3.11 and <3.14. Python 3.12 is recommended for this project.
+The pinned Echopype commit (`b26d049`) requires Python >=3.11 and <3.14.
+Use Python 3.12 (recommended) or 3.13; Python 3.14 is not supported with this
+dependency pin. To use Python 3.13, replace `python3.12` in the command below
+with `python3.13`.
 
 Create the environment:
 
@@ -32,9 +48,12 @@ Create the environment:
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-export SETUPTOOLS_SCM_PRETEND_VERSION=0.11.1.dev0
-python -m pip install -e ".[dev]"
+SETUPTOOLS_SCM_PRETEND_VERSION=0.11.1.dev0 \
+  python -m pip install -e ".[dev]"
 ```
+
+The version override is needed when pip builds the pinned Echopype Git
+dependency, whose checkout does not provide a valid inferred version.
 
 ## First smoke test
 
@@ -342,7 +361,7 @@ echopype-fm run-folder \
   --raw-dir ../../../../../mnt/BSP_NAS2/Acoustics/SLU_Sailor1/Raw_data/2026 \
   --navigation-db data/sailbuoy_metadatabase.db \
   --platform SAILOR1 \
-  --config config/default4.yaml \
+  --config config/default.yaml \
   --output-dir ../../../../../mnt/BSP_NAS2_work/Acoustics_output_data/SLU_Sailor1/2026 \
   --continue-on-error
 ```
@@ -351,7 +370,7 @@ echopype-fm run-folder \
 # First step parallellism 
 # P2 means 2 workers 
 
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 /home/jonas/Documents/vscode/echopype_fm_std/.venv/bin/echopype-fm run-folder   --raw-dir ../../../../../mnt/BSP_NAS2/Acoustics/SLU_Sailor1/Raw_data/2026   --navigation-db data/sailbuoy_metadatabase.db   --platform SAILOR1   --config config/default4.yaml   --output-dir ../../../../../mnt/BSP_NAS2_work/Acoustics_output_data/SLU_Sailor1/2026   --workers 4   --continue-on-error
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 /home/jonas/Documents/vscode/echopype_fm_std/.venv-py313/bin/echopype-fm run-folder   --raw-dir ../../../../../mnt/BSP_NAS2/Acoustics/SLU_Sailor1/Raw_data/2026   --navigation-db data/sailbuoy_metadatabase.db   --platform SAILOR1   --config config/default.yaml   --output-dir ../../../../../mnt/BSP_NAS2_work/Acoustics_output_data/SLU_Sailor1/2026   --workers 4   --continue-on-error
 
 
 Use `--workers N` to process up to `N` independent RAW files concurrently
@@ -478,11 +497,11 @@ python scripts/test_surface.py --output-dir output/surface-rolling-all
 Pass `--raw FILE` more than once to select a subset. The script computes
 calibrated `Sv`, detects the boundary, and closes only temporary Echopype swap
 files; the surface result remains a separate xarray object that can be used
-alongside `EchoData` by downstream stages. The default configuration follows
-the original `find_waves.py` thresholds, averages the range dimension in
-groups of ten samples, and applies a centered three-ping rolling maximum to
-conservatively bridge short gaps. The output directory contains one
-`*_surface.png` overlay per input RAW file.
+alongside `EchoData` by downstream stages. With the default configuration it
+runs the semantic model; configs using `method: threshold` retain the original
+`find_waves.py` detector and its wave thresholds, range coarsening, and
+ping-rolling behavior. The output directory contains one `*_surface.png`
+overlay per input RAW file.
 
 When `use_original_wave_logic` is enabled (the default), tune the surface
 threshold, wave run length, beam dead zone, range coarsening, rolling window,

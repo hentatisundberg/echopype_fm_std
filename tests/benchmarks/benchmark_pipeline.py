@@ -1,7 +1,7 @@
 """Benchmark the production pipeline without reimplementing its stages.
 
 Example:
-    python test/benchmark_pipeline.py \
+    python tests/benchmarks/benchmark_pipeline.py \
         --raw-dir /path/to/raw \
         --navigation-db data/sailbuoy_metadatabase.db \
         --config config/default.yaml \
@@ -20,13 +20,14 @@ import cProfile
 import csv
 import json
 import pstats
-import tempfile
 import time
+import os
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from echopype_fm_std.pipeline import run_pipeline
+from echopype_fm_std.batch import run_folder
 
 
 def _parse_args() -> argparse.Namespace:
@@ -38,6 +39,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--pattern", default="*.raw")
     parser.add_argument("--limit", type=int, default=0, help="Maximum files; 0 means all")
     parser.add_argument("--repetitions", type=int, default=1)
+    parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--report", type=Path, default=Path("pipeline_benchmark.json"))
     parser.add_argument("--profile", action="store_true")
@@ -60,31 +62,47 @@ def _run_one(
     output_dir: Path,
     profile: cProfile.Profile | None,
 ) -> dict[str, Any]:
-    timings: dict[str, float] = {}
     started = time.perf_counter()
-    call = lambda: run_pipeline(  # noqa: E731 - keeps profiling wrapper identical
-        raw_path=raw_path,
+    benchmark_dir = output_dir / "raw"
+    benchmark_dir.mkdir(parents=True, exist_ok=True)
+    linked_raw = benchmark_dir / raw_path.name
+    if not linked_raw.exists():
+        os.symlink(raw_path, linked_raw)
+
+    call = lambda: run_folder(  # noqa: E731 - keeps profiling wrapper identical
+        raw_directory=benchmark_dir,
         navigation_db=args.navigation_db,
         config_path=args.config,
         platform=args.platform,
+        pattern=raw_path.name,
+        continue_on_error=True,
         output_path=output_dir,
-        timings=timings,
+        workers=args.workers,
+        collect_timings=True,
     )
     try:
         if profile is None:
-            result = call()
+            results = call()
         else:
             profile.enable()
             try:
-                result = call()
+                results = call()
             finally:
                 profile.disable()
-        status = "ok"
-        error = None
-        stages_completed = result["stages_completed"]
+        if len(results) != 1:
+            status = "error"
+            error = "run_folder returned no result (the file may have been skipped)"
+            timings = {}
+            stages_completed = []
+        else:
+            status = "ok"
+            error = None
+            timings = results[0].get("timings", {})
+            stages_completed = results[0].get("stages_completed", [])
     except Exception as exc:
         status = "error"
         error = f"{type(exc).__name__}: {exc}"
+        timings = {}
         stages_completed = []
     return {
         "file": str(raw_path),
@@ -156,11 +174,15 @@ def main() -> int:
     raw_files = _files(args)
     report_records: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="echopype-benchmark-") as temporary:
-        output_dir = args.output_dir or Path(temporary)
         profile = cProfile.Profile() if args.profile else None
         for repetition in range(args.repetitions):
+            repetition_output = (
+                args.output_dir / f"repetition-{repetition + 1}"
+                if args.output_dir is not None
+                else Path(temporary) / f"repetition-{repetition + 1}"
+            )
             for raw_path in raw_files:
-                record = _run_one(raw_path, args, output_dir, profile)
+                record = _run_one(raw_path, args, repetition_output, profile)
                 record["repetition"] = repetition + 1
                 report_records.append(record)
         if profile is not None:

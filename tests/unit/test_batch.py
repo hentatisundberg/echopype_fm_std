@@ -68,6 +68,34 @@ def test_run_pipeline_worker_returns_no_large_pipeline_objects(monkeypatch, tmp_
     assert result["source_file"] == "source.raw"
 
 
+def test_run_pipeline_worker_collects_benchmark_timings(monkeypatch, tmp_path):
+    class _BeamGroup:
+        attrs = {"source_file": "source.raw"}
+
+    def fake_run_pipeline(**kwargs):
+        timings = kwargs["timings"]
+        timings["read_raw"] = 1.25
+        return {
+            "beam_group": _BeamGroup(),
+            "stages_completed": ["read_raw"],
+        }
+
+    monkeypatch.setattr(batch, "run_pipeline", fake_run_pipeline)
+
+    result = batch._run_pipeline_worker(
+        tmp_path / "sample.raw",
+        tmp_path / "navigation.db",
+        tmp_path / "config.yaml",
+        "TEST",
+        tmp_path / "output",
+        tmp_path / "run",
+        collect_timings=True,
+    )
+
+    assert result["timings"] == {"read_raw": 1.25}
+    assert result["total_seconds"] >= 0
+
+
 def test_managed_process_pool_reaps_workers_after_worker_failure():
     with pytest.raises(RuntimeError, match="worker failed"):
         with batch._ManagedProcessPool(workers=1, shutdown_timeout=1) as pool:

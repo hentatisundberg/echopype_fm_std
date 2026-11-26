@@ -9,6 +9,7 @@ import numpy as np
 
 from echopype_fm_std.config import calibration_kwargs, load_config
 from echopype_fm_std.io import get_beam_group, open_raw
+from echopype_fm_std.segmentation import detect_semantic_boundaries
 from echopype_fm_std.surface import detect_surface
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,12 +92,34 @@ def process_file(raw_path: Path, config: dict, output_dir: Path, channel: int | 
             **calibration_kwargs(config),
         )
         sv = sv_dataset["Sv"].assign_coords(echo_range=sv_dataset["echo_range"])
-        surface = detect_surface(
-            sv,
-            method=config["surface"].get("method", "threshold"),
-            params=config["surface"],
-            channel=channel,
-        )
+        surface_method = config["surface"].get("method", "threshold")
+        if surface_method == "semantic":
+            segmentation_cfg = config["segmentation"]
+            _, surface = detect_semantic_boundaries(
+                sv_dataset,
+                model_path=segmentation_cfg["model_path"],
+                fallback_surface_range_m=float(
+                    segmentation_cfg.get("fallback_surface_range_m", 1.25)
+                ),
+                imgsz=int(segmentation_cfg.get("imgsz", 1024)),
+                tile_width=int(segmentation_cfg.get("tile_width", 2048)),
+                tile_overlap=int(segmentation_cfg.get("tile_overlap", 128)),
+                channel=(
+                    channel
+                    if channel is not None
+                    else segmentation_cfg.get("channel", 0)
+                ),
+                device=segmentation_cfg.get("device"),
+                image_min_db=float(segmentation_cfg.get("image_min_db", -90.0)),
+                image_max_db=float(segmentation_cfg.get("image_max_db", -30.0)),
+            )
+        else:
+            surface = detect_surface(
+                sv,
+                method=surface_method,
+                params=config["surface"],
+                channel=channel,
+            )
         plot_sv = sv
         if "channel" in plot_sv.dims:
             if channel is None:

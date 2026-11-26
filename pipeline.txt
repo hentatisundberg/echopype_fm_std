@@ -1,0 +1,48 @@
+         259442 function calls (254691 primitive calls) in 331.681 seconds
+
+   Ordered by: cumulative time
+   List reduced from 686 to 40 due to restriction <40>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+        2    0.000    0.000  331.681  165.840 /home/jonas/Documents/vscode/echopype_fm_std/tests/benchmarks/benchmark_pipeline.py:72(<lambda>)
+        2    0.000    0.000  331.681  165.840 /home/jonas/Documents/vscode/echopype_fm_std/src/echopype_fm_std/batch.py:243(run_folder)
+        2    0.000    0.000  331.568  165.784 /home/jonas/Documents/vscode/echopype_fm_std/src/echopype_fm_std/batch.py:110(__exit__)
+        2    0.000    0.000  331.567  165.784 /home/jonas/Documents/vscode/echopype_fm_std/src/echopype_fm_std/batch.py:76(_shutdown)
+        2    0.002    0.001  331.567  165.784 /usr/lib/python3.12/concurrent/futures/process.py:864(shutdown)
+      4/2    0.000    0.000  331.555  165.777 /usr/lib/python3.12/threading.py:1115(join)
+      4/2    0.000    0.000  331.555  165.777 /usr/lib/python3.12/threading.py:1153(_wait_for_tstate_lock)
+   2544/8  310.692    0.122  331.554   41.444 {method 'acquire' of '_thread.lock' objects}
+      4/2    0.000    0.000  331.553  165.776 /usr/lib/python3.12/threading.py:1016(_bootstrap)
+      4/2    0.001    0.000  331.553  165.776 /usr/lib/python3.12/threading.py:1056(_bootstrap_inner)
+        2    0.000    0.000  331.552  165.776 /usr/lib/python3.12/concurrent/futures/process.py:340(run)
+        2    0.000    0.000  331.551  165.776 /usr/lib/python3.12/concurrent/futures/process.py:574(join_executor_internals)
+        2    0.000    0.000  331.550  165.775 /usr/lib/python3.12/concurrent/futures/process.py:578(_join_executor_internals)
+       18    0.054    0.003  322.378   17.910 /usr/lib/python3.12/multiprocessing/util.py:208(__call__)
+        2    0.000    0.000  322.376  161.188 /usr/lib/python3.12/multiprocessing/queues.py:147(join_thread)
+      623    0.122    0.000  311.055    0.499 /usr/lib/python3.12/concurrent/futures/_base.py:263(wait)
+  627/623    0.024    0.000  310.803    0.499 /usr/lib/python3.12/threading.py:637(wait)
+        4    0.000    0.000   19.849    4.962 /usr/lib/python3.12/multiprocessing/process.py:142(join)
+        8    0.000    0.000   19.849    2.481 /usr/lib/python3.12/multiprocessing/popen_fork.py:24(poll)
+        4    0.000    0.000   19.849    4.962 /usr/lib/python3.12/multiprocessing/popen_fork.py:36(wait)
+        8   19.848    2.481   19.848    2.481 {built-in method posix.waitpid}
+        2    0.000    0.000   10.689    5.345 /usr/lib/python3.12/multiprocessing/queues.py:214(_finalize_join)
+        4    0.000    0.000    0.572    0.143 /usr/lib/python3.12/concurrent/futures/process.py:415(wait_result_broken_or_wakeup)
+       10    0.000    0.000    0.570    0.057 /usr/lib/python3.12/multiprocessing/connection.py:1122(wait)
+       10    0.000    0.000    0.569    0.057 /usr/lib/python3.12/selectors.py:402(select)
+       10    0.569    0.057    0.569    0.057 {method 'poll' of 'select.poll' objects}
+        7    0.000    0.000    0.091    0.013 /home/jonas/Documents/vscode/echopype_fm_std/src/echopype_fm_std/config.py:37(load_config)
+        7    0.000    0.000    0.090    0.013 /home/jonas/Documents/vscode/echopype_fm_std/.venv/lib/python3.12/site-packages/yaml/__init__.py:117(safe_load)
+        7    0.000    0.000    0.090    0.013 /home/jonas/Documents/vscode/echopype_fm_std/.venv/lib/python3.12/site-packages/yaml/__init__.py:74(load)
+        7    0.000    0.000    0.088    0.013 /home/jonas/Documents/vscode/echopype_fm_std/.venv/lib/python3.12/site-packages/yaml/constructor.py:47(get_single_data)
+        7    0.000    0.000    0.083    0.012 /home/jonas/Documents/vscode/echopype_fm_std/.venv/lib/python3.12/site-packages/yaml/composer.py:29(get_single_node)
+        7    0.000    0.000    0.082    0.012 /home/jonas/Documents/vscode/echopype_fm_std/.venv/lib/python3.12/site-packages/yaml/composer.py:50(compose_document)
+   1330/7    0.002    0.000    0.082    0.012 /home/jonas/Documents/vscode/echopype_fm_std/.venv/lib/python3.12/site-packages/yaml/composer.py:63(compose_node)
+    105/7    0.001    0.000    0.081    0.012 /home/jonas/Documents/vscode/echopype_fm_std/.venv/lib/python3.12/site-packages/yaml/composer.py:117(compose_mapping_node)
+     3675    0.002    0.000    0.074    0.000 /home/jonas/Documents/vscode/echopype_fm_std/.venv/lib/python3.12/site-packages/yaml/parser.py:94(check_event)
+     9926    0.005    0.000    0.059    0.000 /home/jonas/Documents/vscode/echopype_fm_std/.venv/lib/python3.12/site-packages/yaml/scanner.py:113(check_token)
+      632    0.041    0.000    0.045    0.000 {built-in method builtins.sorted}
+      623    0.004    0.000    0.045    0.000 /usr/lib/python3.12/concurrent/futures/_base.py:144(__init__)
+     1897    0.003    0.000    0.043    0.000 /home/jonas/Documents/vscode/echopype_fm_std/.venv/lib/python3.12/site-packages/yaml/scanner.py:156(fetch_more_tokens)
+        2    0.000    0.000    0.038    0.019 /home/jonas/Documents/vscode/echopype_fm_std/src/echopype_fm_std/batch.py:173(_find_matching_run_directory)
+
+

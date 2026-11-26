@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -82,6 +83,58 @@ def export_boundary_line(
     values.to_csv(Path(output_path), index=False)
 
 
+def _clean_echogram_figure(
+    ping_time: np.ndarray,
+    ranges: np.ndarray,
+    echo: np.ndarray,
+    *,
+    image_min_db: float,
+    image_max_db: float,
+    excluded: np.ndarray | None = None,
+) -> Any:
+    import matplotlib.pyplot as plt
+
+    finite_ranges = ranges[np.isfinite(ranges)]
+    if finite_ranges.size == 0:
+        raise ValueError("echo_range must contain finite values.")
+    range_min = float(finite_ranges.min())
+    range_max = float(finite_ranges.max())
+    time_values = np.asarray(ping_time)
+    if np.issubdtype(time_values.dtype, np.datetime64):
+        time_span = float((time_values[-1] - time_values[0]) / np.timedelta64(1, "s"))
+    else:
+        time_span = float(time_values[-1] - time_values[0])
+
+    width = max(2.0, time_span * 8.0 / 180.0)
+    height = max(2.0, (range_max - range_min) * 8.0 / 180.0)
+    figure, axis = plt.subplots(figsize=(width, height), dpi=180)
+    axis.pcolormesh(
+        time_values,
+        ranges,
+        echo,
+        shading="auto",
+        cmap="viridis",
+        vmin=image_min_db,
+        vmax=image_max_db,
+    )
+    if excluded is not None:
+        axis.pcolormesh(
+            time_values,
+            ranges,
+            excluded,
+            shading="auto",
+            cmap="Greys",
+            vmin=0,
+            vmax=1,
+            alpha=0.45,
+        )
+    axis.set_xlim(time_values[0], time_values[-1])
+    axis.set_ylim(range_max, range_min)
+    axis.axis("off")
+    figure.subplots_adjust(0, 0, 1, 1)
+    return figure
+
+
 def export_mask_echogram(
     sv: xr.Dataset,
     surface_range: xr.DataArray,
@@ -159,42 +212,15 @@ def export_mask_echogram(
         if raw_clean_output_path is None:
             return
 
-    depth_span = float(ranges.max() - ranges.min())
-    time_span = float(
-        (sv["ping_time"].values[-1] - sv["ping_time"].values[0])
-        / np.timedelta64(1, "s")
-    )
-    pixels_per_m = 8.0
-    pixels_per_second = 8.0
-    width = max(2.0, time_span * pixels_per_second / 180.0)
-    height = max(2.0, depth_span * pixels_per_m / 180.0)
-
     def save_clean(path: str | Path, *, apply_mask: bool) -> None:
-        figure, axis = plt.subplots(figsize=(width, height), dpi=180)
-        axis.pcolormesh(
+        figure = _clean_echogram_figure(
             sv["ping_time"].values,
             ranges.values,
             echo.values,
-            shading="auto",
-            cmap="viridis",
-            vmin=-90,
-            vmax=-30,
+            image_min_db=-90,
+            image_max_db=-30,
+            excluded=excluded.where(excluded).values if apply_mask else None,
         )
-        if apply_mask:
-            axis.pcolormesh(
-                sv["ping_time"].values,
-                ranges.values,
-                excluded.where(excluded).values,
-                shading="auto",
-                cmap="Greys",
-                vmin=0,
-                vmax=1,
-                alpha=0.45,
-            )
-        axis.set_xlim(sv["ping_time"].values[0], sv["ping_time"].values[-1])
-        axis.set_ylim(float(ranges.max()), float(ranges.min()))
-        axis.axis("off")
-        figure.subplots_adjust(0, 0, 1, 1)
         figure.savefig(Path(path), dpi=180, pad_inches=0)
         plt.close(figure)
 

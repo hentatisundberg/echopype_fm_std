@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from shutil import copy2
 from threading import current_thread, main_thread
-from time import monotonic, sleep
+from time import monotonic, perf_counter, sleep
 from typing import Any, Iterator
 
 from .config import load_config
@@ -204,7 +204,10 @@ def _run_pipeline_worker(
     platform: str | None,
     output_path: str | Path | None,
     output_directory: str | Path,
+    collect_timings: bool = False,
 ) -> dict[str, Any]:
+    timings: dict[str, float] = {}
+    started = perf_counter()
     try:
         result = run_pipeline(
             raw_path=raw_path,
@@ -213,6 +216,7 @@ def _run_pipeline_worker(
             platform=platform,
             output_path=output_path,
             output_directory=output_directory,
+            timings=timings if collect_timings else None,
         )
         beam_group = result.get("beam_group")
         source_file = (
@@ -220,7 +224,7 @@ def _run_pipeline_worker(
             if beam_group is not None
             else str(raw_path)
         )
-        return {
+        response = {
             "raw_path": raw_path,
             "source_file": source_file,
             "stages_completed": result["stages_completed"],
@@ -228,6 +232,10 @@ def _run_pipeline_worker(
             "run_name": result.get("run_name"),
             "output_directory": result.get("output_directory"),
         }
+        if collect_timings:
+            response["timings"] = timings
+            response["total_seconds"] = perf_counter() - started
+        return response
     finally:
         gc.collect()
 
@@ -244,6 +252,7 @@ def run_folder(
     workers: int = 1,
     task_timeout: float | None = None,
     shutdown_timeout: float = _DEFAULT_SHUTDOWN_TIMEOUT,
+    collect_timings: bool = False,
 ) -> list[dict[str, Any]]:
     """Run the pipeline for every unprocessed matching RAW file.
 
@@ -309,6 +318,7 @@ def run_folder(
                         platform,
                         output_path,
                         batch_output_directory,
+                        collect_timings,
                     )
                 )
             except Exception as exc:
@@ -332,6 +342,7 @@ def run_folder(
                     platform,
                     output_path,
                     batch_output_directory,
+                    collect_timings,
                 )
                 futures[future] = (raw_path, monotonic())
 

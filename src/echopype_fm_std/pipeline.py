@@ -20,6 +20,7 @@ from .masks import (
     summarize_boundaries,
 )
 from .navigation import add_navigation_to_echodata, align_navigation, read_navigation
+from .segmentation import detect_semantic_boundaries
 from .single_target import detect_fm_targets, mask_target_dataset, prepare_fm_sp
 from .surface import detect_surface
 from .targets import export_targets_csv, filter_targets_by_ts
@@ -53,7 +54,8 @@ def run_pipeline(
     each major stage. Timing is opt-in so normal pipeline runs have no
     additional result fields or output files.
     """
-    cfg = load_config(config_path)
+    with _timed_stage("load_config", timings):
+        cfg = load_config(config_path)
     raw_path = Path(raw_path)
     config_path = Path(config_path)
 
@@ -68,18 +70,20 @@ def run_pipeline(
         nav_cfg = cfg["navigation"]
         selected_platform = platform or nav_cfg["platform"]
         with _timed_stage("navigation", timings):
-            nav = read_navigation(
-                navigation_db,
-                platform=selected_platform,
-                start_time=ping_time.values[0],
-                end_time=ping_time.values[-1],
-            )
-            nav_aligned = align_navigation(
-                nav,
-                ping_time,
-                max_gap_seconds=nav_cfg.get("max_gap_seconds"),
-            )
-            add_navigation_to_echodata(ed, nav_aligned)
+            with _timed_stage("navigation_db_load", timings):
+                nav = read_navigation(
+                    navigation_db,
+                    platform=selected_platform,
+                    start_time=ping_time.values[0],
+                    end_time=ping_time.values[-1],
+                )
+            with _timed_stage("navigation_alignment", timings):
+                nav_aligned = align_navigation(
+                    nav,
+                    ping_time,
+                    max_gap_seconds=nav_cfg.get("max_gap_seconds"),
+                )
+                add_navigation_to_echodata(ed, nav_aligned)
 
         result: dict[str, Any] = {
             "echo_data": ed,
@@ -99,6 +103,8 @@ def run_pipeline(
             )
         bottom_cfg = cfg["bottom"]
         bottom_method = bottom_cfg.get("method", "blackwell")
+        surface_cfg = cfg["surface"]
+        surface_method = surface_cfg.get("method", "threshold")
         bottom_dataset = sv
         if bottom_method == "blackwell":
             with _timed_stage("bottom_input_preparation", timings):
@@ -111,11 +117,34 @@ def run_pipeline(
                     to_disk=False,
                 )
         result["sv"] = sv
+        semantic_boundaries = None
+        if "semantic" in {bottom_method, surface_method}:
+            with _timed_stage("semantic_inference", timings):
+                segmentation_cfg = cfg["segmentation"]
+                semantic_boundaries = detect_semantic_boundaries(
+                    sv,
+                    model_path=segmentation_cfg["model_path"],
+                    fallback_surface_range_m=float(
+                        segmentation_cfg.get("fallback_surface_range_m", 1.25)
+                    ),
+                    imgsz=int(segmentation_cfg.get("imgsz", 1024)),
+                    tile_width=int(segmentation_cfg.get("tile_width", 2048)),
+                    tile_overlap=int(segmentation_cfg.get("tile_overlap", 128)),
+                    channel=segmentation_cfg.get("channel", 0),
+                    device=segmentation_cfg.get("device"),
+                    image_min_db=float(segmentation_cfg.get("image_min_db", -90.0)),
+                    image_max_db=float(segmentation_cfg.get("image_max_db", -30.0)),
+                )
         with _timed_stage("bottom_detection", timings):
-            if bottom_method == "blackwell":
+            if bottom_method == "semantic":
+                if semantic_boundaries is None:
+                    raise RuntimeError("Semantic bottom detection did not produce boundaries.")
+                result["bottom"] = semantic_boundaries[0]
+            elif bottom_method == "blackwell":
                 result["bottom"] = blackwell_optimized(
                     bottom_dataset,
                     params=bottom_cfg.get("params", {}),
+                    timings=timings,
                 )
             elif bottom_method in {"legacy", "echoedge"}:
                 result["bottom"] = legacy_bottom(
@@ -127,70 +156,78 @@ def run_pipeline(
                     bottom_dataset,
                     method=bottom_method,
                     params=bottom_cfg.get("params", {}),
+                    timings=timings,
                 )
         result["stages_completed"].append("bottom_detection")
         with _timed_stage("surface_detection", timings):
-            result["surface"] = detect_surface(
-                sv,
-                method=cfg["surface"].get("method", "threshold"),
-                params=cfg["surface"],
-            )
+            if surface_method == "semantic":
+                if semantic_boundaries is None:
+                    raise RuntimeError("Semantic surface detection did not produce boundaries.")
+                result["surface"] = semantic_boundaries[1]
+            else:
+                result["surface"] = detect_surface(
+                    sv,
+                    method=surface_method,
+                    params=surface_cfg,
+                )
         result["stages_completed"].append("surface_detection")
         integration_cfg = cfg.get("echo_integration", {})
         output_cfg = cfg.get("output", {})
-        if output_directory is not None:
-            output_root = Path(output_directory)
-            run_name = output_root.name
-        else:
-            output_parent = Path(
-                output_path if output_path is not None else output_cfg.get("directory", "output")
+        with _timed_stage("output_directory_setup", timings):
+            if output_directory is not None:
+                output_root = Path(output_directory)
+                run_name = output_root.name
+            else:
+                output_parent = Path(
+                    output_path if output_path is not None else output_cfg.get("directory", "output")
+                )
+                run_name = f"run_{uuid4().hex}"
+                output_root = output_parent / run_name
+            output_root.mkdir(parents=True, exist_ok=output_directory is not None)
+            copy2(config_path, output_root / "config.yaml")
+            result["run_name"] = run_name
+            result["output_directory"] = output_root
+            images_dir = output_root / output_cfg.get("images_directory", "images")
+            masked_images_dir = images_dir / output_cfg.get(
+                "masked_images_subdirectory", "masked_with_axes"
             )
-            run_name = f"run_{uuid4().hex}"
-            output_root = output_parent / run_name
-        output_root.mkdir(parents=True, exist_ok=output_directory is not None)
-        copy2(config_path, output_root / "config.yaml")
-        result["run_name"] = run_name
-        result["output_directory"] = output_root
-        images_dir = output_root / output_cfg.get("images_directory", "images")
-        masked_images_dir = images_dir / output_cfg.get(
-            "masked_images_subdirectory", "masked_with_axes"
-        )
-        clean_images_dir = images_dir / output_cfg.get(
-            "clean_images_subdirectory", "masked_clean"
-        )
-        raw_images_dir = images_dir / output_cfg.get(
-            "raw_images_subdirectory", "raw_clean"
-        )
-        masks_dir = output_root / output_cfg.get("masks_directory", "masks")
-        targets_dir = output_root / output_cfg.get("targets_directory", "single_targets")
-        integration_dir = output_root / output_cfg.get(
-            "integration_directory", "integration"
-        )
-        boundary_lines_dir = output_root / output_cfg.get(
-            "boundary_lines_directory", "boundary_lines"
-        )
-        for directory in (
-            masked_images_dir,
-            clean_images_dir,
-            raw_images_dir,
-            masks_dir,
-            targets_dir,
-            integration_dir,
-            boundary_lines_dir,
-        ):
-            directory.mkdir(parents=True, exist_ok=True)
+            clean_images_dir = images_dir / output_cfg.get(
+                "clean_images_subdirectory", "masked_clean"
+            )
+            raw_images_dir = images_dir / output_cfg.get(
+                "raw_images_subdirectory", "raw_clean"
+            )
+            masks_dir = output_root / output_cfg.get("masks_directory", "masks")
+            targets_dir = output_root / output_cfg.get("targets_directory", "single_targets")
+            integration_dir = output_root / output_cfg.get(
+                "integration_directory", "integration"
+            )
+            boundary_lines_dir = output_root / output_cfg.get(
+                "boundary_lines_directory", "boundary_lines"
+            )
+            for directory in (
+                masked_images_dir,
+                clean_images_dir,
+                raw_images_dir,
+                masks_dir,
+                targets_dir,
+                integration_dir,
+                boundary_lines_dir,
+            ):
+                directory.mkdir(parents=True, exist_ok=True)
         surface_line_path = boundary_lines_dir / f"{raw_path.stem}_surface.csv"
         bottom_line_path = boundary_lines_dir / f"{raw_path.stem}_bottom.csv"
-        export_boundary_line(
-            result["surface"],
-            surface_line_path,
-            value_name="surface_range_m",
-        )
-        export_boundary_line(
-            result["bottom"],
-            bottom_line_path,
-            value_name="bottom_range_m",
-        )
+        with _timed_stage("boundary_line_export", timings):
+            export_boundary_line(
+                result["surface"],
+                surface_line_path,
+                value_name="surface_range_m",
+            )
+            export_boundary_line(
+                result["bottom"],
+                bottom_line_path,
+                value_name="bottom_range_m",
+            )
         result["surface_line_csv"] = surface_line_path
         result["bottom_line_csv"] = bottom_line_path
         if integration_cfg.get("enabled", True):
@@ -212,7 +249,8 @@ def run_pipeline(
                 )
                 result["echo_integration"] = integration
                 integration_path = integration_dir / f"{raw_path.stem}_echo_integration.csv"
-                export_integration_csv(integration, integration_path)
+                with _timed_stage("integration_csv_export", timings):
+                    export_integration_csv(integration, integration_path)
                 result["echo_integration_csv"] = integration_path
                 result["stages_completed"].append("echo_integration")
         with _timed_stage("mask_summary", timings):
@@ -223,32 +261,37 @@ def run_pipeline(
                 transducer_depth_m=input_cfg.get("transducer_depth_m"),
             )
             mask_path = masks_dir / f"{raw_path.stem}_mask_summary.csv"
-            export_boundary_summary(mask_summary, mask_path)
+            with _timed_stage("mask_summary_export", timings):
+                export_boundary_summary(mask_summary, mask_path)
         result["mask_summary"] = mask_summary
         result["mask_summary_csv"] = mask_path
         result["stages_completed"].append("mask_summary")
         target_cfg = cfg.get("single_target", {})
         if target_cfg.get("enabled", False):
             with _timed_stage("single_target_detection", timings):
-                sp_angle = prepare_fm_sp(ed, bg, input_cfg)
-                sp_for_detection = mask_target_dataset(
-                    sp_angle.isel(channel=0).load(),
-                    result["surface"],
-                    result["bottom"],
-                )
-                target_params = dict(target_cfg.get("params", {}))
-                ts_min = float(target_params.pop("TS_comp_min", -60.0))
-                ts_max = target_params.pop("TS_comp_max", None)
-                targets = detect_fm_targets(sp_for_detection, target_params)
-                targets_ts = ep.calibrate.compute_TS(
-                    sp_angle.load(),
-                    point_locations=targets,
-                )
-                filtered_targets = filter_targets_by_ts(
-                    targets_ts,
-                    ts_comp_min=ts_min,
-                    ts_comp_max=ts_max,
-                )
+                with _timed_stage("single_target_prepare", timings):
+                    sp_angle = prepare_fm_sp(ed, bg, input_cfg)
+                    sp_for_detection = mask_target_dataset(
+                        sp_angle.isel(channel=0).load(),
+                        result["surface"],
+                        result["bottom"],
+                    )
+                with _timed_stage("single_target_detection_algorithm", timings):
+                    target_params = dict(target_cfg.get("params", {}))
+                    ts_min = float(target_params.pop("TS_comp_min", -60.0))
+                    ts_max = target_params.pop("TS_comp_max", None)
+                    targets = detect_fm_targets(sp_for_detection, target_params)
+                with _timed_stage("single_target_ts_calibration", timings):
+                    targets_ts = ep.calibrate.compute_TS(
+                        sp_angle.load(),
+                        point_locations=targets,
+                    )
+                with _timed_stage("single_target_filter", timings):
+                    filtered_targets = filter_targets_by_ts(
+                        targets_ts,
+                        ts_comp_min=ts_min,
+                        ts_comp_max=ts_max,
+                    )
                 target_path = targets_dir / f"{raw_path.stem}_single_targets.csv"
                 nav_values = nav_aligned
                 survey_metadata = {
@@ -260,17 +303,18 @@ def run_pipeline(
                     "survey_end_longitude": float(nav_values["longitude"].isel(ping_time=-1)),
                     "single_target_TS_comp_min_dB": ts_min,
                 }
-                export_targets_csv(
-                    filtered_targets,
-                    target_path,
-                    include_metadata_columns=cfg.get("output", {}).get(
-                        "include_metadata_columns", False
-                    ),
-                    ts_comp_min=ts_min,
-                    ts_comp_max=ts_max,
-                    navigation=nav_values,
-                    survey_metadata=survey_metadata,
-                )
+                with _timed_stage("single_target_csv_export", timings):
+                    export_targets_csv(
+                        filtered_targets,
+                        target_path,
+                        include_metadata_columns=cfg.get("output", {}).get(
+                            "include_metadata_columns", False
+                        ),
+                        ts_comp_min=ts_min,
+                        ts_comp_max=ts_max,
+                        navigation=nav_values,
+                        survey_metadata=survey_metadata,
+                    )
                 result["single_target_dataset"] = targets_ts
                 result["single_target_filtered_dataset"] = filtered_targets
                 result["single_target_csv"] = target_path
@@ -299,4 +343,5 @@ def run_pipeline(
         result["stages_completed"].append("mask_images")
         return result
     finally:
-        ed.cleanup_swap_files()
+        with _timed_stage("cleanup_swap_files", timings):
+            ed.cleanup_swap_files()
