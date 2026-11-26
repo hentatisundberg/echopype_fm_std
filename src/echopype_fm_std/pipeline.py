@@ -18,7 +18,6 @@ from .masks import (
     export_boundary_line,
     export_boundary_summary,
     export_mask_echogram,
-    export_raw_clean_echogram,
     summarize_boundaries,
 )
 from .navigation import add_navigation_to_echodata, align_navigation, read_navigation

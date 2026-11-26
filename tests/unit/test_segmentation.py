@@ -1,7 +1,20 @@
+from pathlib import Path
+
 import numpy as np
 import xarray as xr
 
+from echopype_fm_std.config import load_config
 from echopype_fm_std.segmentation import detect_semantic_boundaries
+
+
+def test_default_config_keeps_semantic_inference_settings():
+    config = load_config(Path(__file__).parents[2] / "config" / "default.yaml")
+    segmentation = config["segmentation"]
+
+    assert segmentation["model_path"]
+    assert segmentation["imgsz"] == 1024
+    assert segmentation["tile_width"] == 2048
+    assert segmentation["tile_overlap"] == 128
 
 
 class _FakeSemanticModel:

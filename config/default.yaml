@@ -116,23 +116,6 @@ echo_integration:
   layer_size_m: 10.0
   distance_bin_nmi: 0.1
 
-segmentation:
-  enabled: false
-  # Set this to a YOLO instance-segmentation .pt model to replace both
-  # bottom and surface/turbidity threshold detections.
-  model_path: null
-  device: cpu
-  conf: 0.25
-  iou: 0.45
-  imgsz: null
-  retina_masks: true
-  minimum_mask_pixels: 20
-  rolling_ping_window: 1
-  class_names:
-    seafloor: seafloor
-    surface_turbidity: surface_turbidity
-    near_field: near_field
-
 output:
   directory: "output"
   images_directory: "images"
