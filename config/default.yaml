@@ -78,7 +78,7 @@ bottom:
       threshold_db: -45.0
 
 segmentation:
-  model_path: ../../vscode/echogram_clustering/data/al/runs/round_05/weights/best.pt
+  model_path: ../../vscode/echogram_clustering/data/al/runs/round_08/weights/best.pt
   imgsz: 1024
   tile_width: 2048  # Rendered-image pixels
   tile_overlap: 128  # Rendered-image pixels
