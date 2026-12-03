@@ -104,7 +104,7 @@ def main() -> None:
             print("No files were processed.")
         for result in results:
             print(
-                f"Completed {result.get('source_file', result.get('raw_path', 'RAW'))}: "
+                f"  Stages for {result.get('source_file', result.get('raw_path', 'RAW'))}: "
                 f"{', '.join(result['stages_completed'])}"
             )
         return

@@ -7,6 +7,7 @@ import secrets
 import signal
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from shutil import copy2
 from threading import current_thread, main_thread
@@ -197,6 +198,22 @@ def _target_output_path(
     return target_path if target_path.exists() else None
 
 
+def _write_processing_log(
+    log_path: Path,
+    raw_path: Path,
+    status: str,
+    elapsed: float,
+    error: Exception | None = None,
+) -> None:
+    timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    entry = f"{timestamp} | {status:<5} | {elapsed:.2f}s | {raw_path}"
+    if error is not None:
+        message = f"{type(error).__name__}: {error}".replace("\n", " ").replace("\r", " ")
+        entry += f" | {message}"
+    with log_path.open("a", encoding="utf-8") as log_file:
+        log_file.write(entry + "\n")
+
+
 def _run_pipeline_worker(
     raw_path: Path,
     navigation_db: str | Path,
@@ -274,6 +291,7 @@ def run_folder(
     failures: list[tuple[Path, Exception]] = []
     skipped: list[Path] = []
     pending_paths: list[Path] = []
+    raw_indices = {raw_path: index for index, raw_path in enumerate(raw_paths, start=1)}
     output_parent = _output_parent(output_path, config_path)
     with _run_directory_lock(output_parent):
         existing_run_directory = _find_matching_run_directory(output_parent, config_path)
@@ -290,43 +308,70 @@ def run_folder(
             )
             if target_path is not None:
                 skipped.append(raw_path)
-                print(f"SKIPPED {raw_path}: target output already exists at {target_path}")
+                print(
+                    f"[{raw_indices[raw_path]}/{len(raw_paths)}] "
+                    f"SKIPPED {raw_path.name} (target output already exists)"
+                )
                 continue
             pending_paths.append(raw_path)
 
-        batch_output_directory = (
-            existing_run_directory
-            or _create_batch_output_directory(output_path, config_path)
-            if pending_paths
-            else None
-        )
+        if pending_paths:
+            batch_output_directory = existing_run_directory or _create_batch_output_directory(
+                output_path, config_path
+            )
+        else:
+            batch_output_directory = existing_run_directory
 
-    def record_failure(raw_path: Path, exc: Exception) -> None:
+    processing_log = (
+        Path(batch_output_directory) / "processing.log"
+        if batch_output_directory is not None
+        else None
+    )
+    if processing_log is not None:
+        processing_log.touch(exist_ok=True)
+
+    def record_failure(raw_path: Path, exc: Exception, elapsed: float) -> None:
+        if processing_log is not None:
+            _write_processing_log(processing_log, raw_path, "ERROR", elapsed, exc)
+        print(
+            f"[{raw_indices[raw_path]}/{len(raw_paths)}] ERROR {raw_path.name} "
+            f"({elapsed:.2f}s): {type(exc).__name__}: {exc}"
+        )
         if not continue_on_error:
             raise exc
         failures.append((raw_path, exc))
-        print(f"FAILED {raw_path}: {exc}")
+
+    def record_success(raw_path: Path, result: dict[str, Any], elapsed: float) -> None:
+        if processing_log is not None:
+            _write_processing_log(processing_log, raw_path, "DONE", elapsed)
+        print(
+            f"[{raw_indices[raw_path]}/{len(raw_paths)}] DONE {raw_path.name} "
+            f"({elapsed:.2f}s)"
+        )
+        results.append(result)
 
     if workers == 1:
         for raw_path in pending_paths:
+            started = perf_counter()
+            print(f"[{raw_indices[raw_path]}/{len(raw_paths)}] PROCESSING {raw_path.name}")
             try:
-                results.append(
-                    _run_pipeline_worker(
-                        raw_path,
-                        navigation_db,
-                        config_path,
-                        platform,
-                        output_path,
-                        batch_output_directory,
-                        collect_timings,
-                    )
+                result = _run_pipeline_worker(
+                    raw_path,
+                    navigation_db,
+                    config_path,
+                    platform,
+                    output_path,
+                    batch_output_directory,
+                    collect_timings,
                 )
             except Exception as exc:
-                record_failure(raw_path, exc)
-    else:
+                record_failure(raw_path, exc, perf_counter() - started)
+            else:
+                record_success(raw_path, result, perf_counter() - started)
+    elif pending_paths:
         pool_workers = min(workers, len(pending_paths))
         with _ManagedProcessPool(pool_workers, shutdown_timeout) as executor:
-            futures: dict[Any, tuple[Path, float]] = {}
+            futures: dict[Any, tuple[Path, float, float]] = {}
             pending_iterator = iter(pending_paths)
 
             def submit_next() -> None:
@@ -334,6 +379,9 @@ def run_folder(
                     raw_path = next(pending_iterator)
                 except StopIteration:
                     return
+                print(
+                    f"[{raw_indices[raw_path]}/{len(raw_paths)}] PROCESSING {raw_path.name}"
+                )
                 future = executor.submit(
                     _run_pipeline_worker,
                     raw_path,
@@ -344,7 +392,7 @@ def run_folder(
                     batch_output_directory,
                     collect_timings,
                 )
-                futures[future] = (raw_path, monotonic())
+                futures[future] = (raw_path, monotonic(), perf_counter())
 
             for _ in range(pool_workers):
                 submit_next()
@@ -359,7 +407,7 @@ def run_folder(
                         max(
                             0.0,
                             task_timeout
-                            - min(now - started for _, started in futures.values()),
+                            - min(now - started for _, started, _ in futures.values()),
                         ),
                     )
                 done, _ = wait(
@@ -373,23 +421,38 @@ def run_folder(
                         timed_out = next(
                             (
                                 (future, raw_path)
-                                for future, (raw_path, started) in futures.items()
+                                for future, (raw_path, started, _) in futures.items()
                                 if now - started > task_timeout
                             ),
                             None,
                         )
                         if timed_out is not None:
-                            _, raw_path = timed_out
-                            raise TimeoutError(
+                            future, raw_path = timed_out
+                            error = TimeoutError(
                                 f"Processing {raw_path} exceeded task_timeout={task_timeout}s."
                             )
+                            record_failure(
+                                raw_path,
+                                error,
+                                perf_counter() - futures[future][2],
+                            )
+                            raise error
                     continue
                 for future in done:
-                    raw_path, _ = futures.pop(future)
+                    raw_path, _, started = futures.pop(future)
                     try:
-                        completed[raw_path] = future.result()
+                        result = future.result()
                     except Exception as exc:
-                        record_failure(raw_path, exc)
+                        record_failure(raw_path, exc, perf_counter() - started)
+                    else:
+                        elapsed = perf_counter() - started
+                        if processing_log is not None:
+                            _write_processing_log(processing_log, raw_path, "DONE", elapsed)
+                        print(
+                            f"[{raw_indices[raw_path]}/{len(raw_paths)}] DONE {raw_path.name} "
+                            f"({elapsed:.2f}s)"
+                        )
+                        completed[raw_path] = result
                     submit_next()
             results.extend(
                 completed[raw_path] for raw_path in pending_paths if raw_path in completed

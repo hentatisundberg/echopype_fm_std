@@ -1,4 +1,5 @@
 import os
+import re
 import signal
 import time
 from pathlib import Path
@@ -225,6 +226,54 @@ def test_run_folder_creates_new_directory_for_different_config(tmp_path, monkeyp
     assert len(calls) == 1
     assert calls[0]["output_directory"] != old_run
     assert calls[0]["output_directory"].parent == tmp_path / "output"
+
+
+def test_run_folder_logs_processing_times_and_errors(tmp_path, monkeypatch, capsys):
+    raw_directory = tmp_path / "raw"
+    raw_directory.mkdir()
+    failed_raw = raw_directory / "a-failed.raw"
+    successful_raw = raw_directory / "b-successful.raw"
+    failed_raw.touch()
+    successful_raw.touch()
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "navigation:\n  platform: TEST\noutput:\n  directory: output\n",
+        encoding="utf-8",
+    )
+
+    def fake_run_pipeline(**kwargs):
+        if kwargs["raw_path"] == failed_raw:
+            raise ValueError("invalid datagram")
+        return {
+            "stages_completed": ["read_raw"],
+            "output_directory": kwargs["output_directory"],
+        }
+
+    monkeypatch.setattr(batch, "run_pipeline", fake_run_pipeline)
+    results = batch.run_folder(
+        raw_directory,
+        tmp_path / "navigation.db",
+        config_path,
+        output_path=tmp_path / "output",
+        continue_on_error=True,
+    )
+
+    assert len(results) == 1
+    run_directory = results[0]["output_directory"]
+    log_path = Path(run_directory) / "processing.log"
+    log = log_path.read_text(encoding="utf-8")
+    log_entries = log.splitlines()
+    assert len(log_entries) == 2
+    assert all(re.search(r"\|\s+\d+\.\d{2}s\s+\|", entry) for entry in log_entries)
+    assert "DONE" in log
+    assert "b-successful.raw" in log
+    assert "ERROR" in log
+    assert "a-failed.raw" in log
+    assert "ValueError: invalid datagram" in log
+    output = capsys.readouterr().out
+    assert "[1/2] PROCESSING a-failed.raw" in output
+    assert "[2/2] DONE b-successful.raw" in output
+    assert "[1/2] ERROR a-failed.raw" in output
 
 
 def test_new_batch_directory_is_marked_before_workers_start(tmp_path):

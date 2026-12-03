@@ -426,7 +426,9 @@ compare boundary lines, integrated NASC cells, and target rows against an
 unoptimized reference before adoption.
 
 To process every RAW file in a folder, continue past files that fail while
-printing a summary at the end:
+printing a summary at the end. The runner reports each file's progress and
+elapsed time in the console, and writes per-file completion times and errors
+to `processing.log` in the batch output directory:
 
 ```bash
 
