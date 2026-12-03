@@ -28,52 +28,64 @@ calibration:        # 28.55 for Sailor 2, 29.03 for Sailor 1
   gain_correction: 29.03
   equivalent_beam_angle: -21
 
-
 surface:
+  method: semantic
+  threshold_db: -77.0
+  consecutive_samples: 3
+  dead_zone_samples: 10
   range_bin_fraction: 0.1
-  wave_threshold_db: -60.0
-  wave_threshold_layer_db: -80.0
-  layer_quantile: 0.99
-  layer_strength_threshold_db: -70.0
-  extreme_wave_size_m: 10.0
-  beam_dead_zone_samples: 10
-  layer_minimum_samples: 100
-  wave_consecutive_samples: 3
-  layer_consecutive_pings: 3
   rolling_ping_window: 3
   use_original_wave_logic: true
+  wave_threshold_db: -77.0
+  wave_threshold_layer_db: -68.0
+  wave_consecutive_samples: 3
+  beam_dead_zone_samples: 10
+  layer_quantile: 0.7
+  layer_strength_threshold_db: -80.0
+  layer_consecutive_pings: 3
+  layer_minimum_samples: 10
+  extreme_wave_size_m: 70.0
 
 bottom:
-  method: blackwell
+  method: semantic
   params:
     var_name: Sv
-    threshold:
-    - -50.0
-    - 0.03
-    - 0.03
-    offset: -1.0
-    r0: 5
-    r1: 100
-    wtheta: 2
-    wphi: 2
+    threshold: [-35.0, 0.03, 0.03]
+    offset: -1
+    r0: 5.0
+    r1: 100.0
+    wtheta: 28
+    wphi: 52
+    # Experimental Sv and bottom-line conditioning. "none" preserves the
+    # direct Blackwell result; promote alternatives only after validation.
     preprocessing:
       method: median_max
-      window: 95
-      median_window: 95
-      max_window: 201
-      max_gap: 9
+      window: 3
+      median_window: 5
+      max_window: 5
+      max_gap: 3
     postprocessing:
       method: max_interpolate
-      window: 99
-      max_deviation_m: 2.0
-      max_gap: 99
-      edge_fill: nearest
-      max_edge_gap: 99
+      window: 7
+      max_deviation_m: 10.0
+      max_gap: 7
+      # "linear" extrapolates leading/trailing gaps; 0 means no edge limit.
+      edge_fill: linear
+      max_edge_gap: 0
     refinement:
       enabled: true
-      window_m: 1.5
-      threshold_db: -30.0
+      window_m: 3.0
+      threshold_db: -45.0
 
+segmentation:
+  model_path: models/yolo26_seg_v8.pt
+  imgsz: 1024
+  tile_width: 2048  # Rendered-image pixels
+  tile_overlap: 128  # Rendered-image pixels
+  channel: 0
+  fallback_surface_range_m: 1.5
+  image_min_db: -90.0
+  image_max_db: -30.0
 
 single_target:
   enabled: true
@@ -103,21 +115,6 @@ echo_integration:
   relative_to_surface: true
   layer_size_m: 10.0
   distance_bin_nmi: 0.1
-
-segmentation:
-  enabled: false
-  model_path: null
-  device: cpu
-  conf: 0.25
-  iou: 0.45
-  imgsz: null
-  retina_masks: true
-  minimum_mask_pixels: 20
-  rolling_ping_window: 1
-  class_names:
-    seafloor: seafloor
-    surface_turbidity: surface_turbidity
-    near_field: near_field
 
 output:
   directory: "output"
