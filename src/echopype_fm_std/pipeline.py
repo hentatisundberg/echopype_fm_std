@@ -10,6 +10,7 @@ from uuid import uuid4
 import echopype as ep
 
 from .bottom import blackwell_optimized, detect_bottom, legacy_bottom
+from .calibration import filter_time_calibration_kwargs
 from .config import calibration_kwargs, load_config
 from .image_segmentation import detect_segmentation_boundaries
 from .integration import export_integration_csv, integrate_echoes
@@ -101,6 +102,11 @@ def run_pipeline(
                 waveform_mode=input_cfg["waveform_mode"],
                 encode_mode=input_cfg["encoding_mode"],
                 **calibration_kwargs(cfg),
+                **filter_time_calibration_kwargs(
+                    ed["Vendor_specific"],
+                    sonar_model=ed.sonar_model,
+                    encode_mode=input_cfg["encoding_mode"],
+                ),
             )
         bottom_cfg = cfg["bottom"]
         bottom_method = bottom_cfg.get("method", "blackwell")

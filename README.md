@@ -208,6 +208,11 @@ directories. The `navigation.platform` value is required because the SQLite
 database contains positions for multiple platforms; use the per-run
 `--platform` option when a file belongs to another platform.
 
+For complex EK80 data with multiple filter times, calibration automatically
+uses Echopype's single-filter optimization only when all WBT/PC coefficients
+and decimation values are identical across those times. If any value differs
+or required metadata is missing, the pipeline uses all filter times.
+
 Each successful pipeline invocation creates a unique random run directory
 under `output.directory` (or the `--output-dir` value for `run-folder`). The
 directory contains the copied input configuration as `config.yaml`, plus the
@@ -366,6 +371,19 @@ The command prints stage averages and writes JSON and CSV reports. Add
 and add `--profile` for a `cProfile` report. Benchmark output is written to
 a temporary output directory unless `--output-dir` is supplied. The timing
 collector is opt-in and does not alter normal pipeline results.
+
+To compare the datagram structure of one normally processing RAW file with a
+suspected slow file without running the processing pipeline:
+
+```bash
+python scripts/compare_raw_files.py /path/to/normal.raw /path/to/slow.raw \
+  --json-out raw_comparison.json
+```
+
+The report compares datagram counts and sizes, per-channel RAW sample counts,
+and FIL1 timestamps, coefficient lengths, decimation factors, and coefficient
+signatures. It reads and validates datagram framing but does not calibrate or
+rectangularize the acoustic data.
 
 For a bottom-detector-only breakdown, including calibration, Blackwell input
 preparation, preprocessing, Echopype detection, postprocessing, and

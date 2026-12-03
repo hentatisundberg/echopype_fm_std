@@ -11,6 +11,8 @@ from echopype.calibrate.ek80_complex import (
     get_transmit_signal,
 )
 
+from .calibration import filter_time_calibration_kwargs
+
 
 class SingleTargetNotImplementedError(NotImplementedError):
     """Raised when FM single-target detection is not yet wired."""
@@ -59,6 +61,11 @@ def prepare_fm_sp(echodata: Any, beam_group: xr.Dataset, input_cfg: dict[str, An
         echodata,
         waveform_mode=input_cfg["waveform_mode"],
         encode_mode=input_cfg["encoding_mode"],
+        **filter_time_calibration_kwargs(
+            echodata["Vendor_specific"],
+            sonar_model=echodata.sonar_model,
+            encode_mode=input_cfg["encoding_mode"],
+        ),
     )
     sp_angle = ep.consolidate.add_splitbeam_angle(
         sp,
