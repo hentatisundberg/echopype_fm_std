@@ -451,12 +451,9 @@ echopype-fm run-folder \
 
 
 # SPRATTUS
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 /home/jonas/Documents/vscode/echopype_fm_std/.venv-py313/bin/echopype-fm run-folder   --raw-dir ../../../../../mnt/BSP_NAS2/Acoustics/SLU_Sailor1/Raw_data/2024   --navigation-db data/sailbuoy_metadatabase.db   --platform SAILOR1   --config config/default.yaml   --output-dir ../../../../../mnt/BSP_NAS2_work/Acoustics_output_data/SLU_Sailor1/2024   --workers 8   --continue-on-error
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 /home/jonas/Documents/vscode/echopype_fm_std/.venv-py313/bin/echopype-fm run-folder   --raw-dir ../../../../../mnt/BSP_NAS2/Acoustics/SLU_Sailor1/Raw_data/2025   --navigation-db data/sailbuoy_metadatabase.db   --platform SAILOR1   --config config/default.yaml   --output-dir ../../../../../mnt/BSP_NAS2_work/Acoustics_output_data/SLU_Sailor1/2025   --workers 8   --continue-on-error
 
 # LARUS 
-
-scp jonas@77.235.243.22:/home/jonas/Documents/vscode/echogram_clustering/data/al/runs/round_08/weights/best.pt data/al/runs/round_08/weights/best.pt
- 
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 /home/jonas/Documents/echopype_fm_std/.venv/bin/echopype-fm run-folder   --raw-dir ../../../../../mnt/BSP_NAS2/Acoustics/SLU_Sailor1/Raw_data/2019   --navigation-db data/sailbuoy_metadatabase.db   --platform SAILOR1   --config config/default_larus.yaml   --output-dir ../../../../../mnt/BSP_NAS2_work/Acoustics_output_data/SLU_Sailor1/2019   --workers 4   --continue-on-error
 
 
