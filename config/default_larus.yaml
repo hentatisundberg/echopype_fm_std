@@ -78,7 +78,7 @@ bottom:
       threshold_db: -45.0
 
 segmentation:
-  model_path: models/yolo26_seg_v8.pt
+  model_path: ../../../../../mnt/BSP_NAS2/Software_Models/echogram_segmentation/models/yolo26s_seg_echograms_13.pt
   imgsz: 1024
   tile_width: 2048  # Rendered-image pixels
   tile_overlap: 128  # Rendered-image pixels
