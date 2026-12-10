@@ -780,6 +780,78 @@ Echopype's `update_platform()` API. The aligned navigation dataset is also
 retained as a project-level diagnostic view and is used for integration and
 target-level position export.
 
+## Post-processed acoustic database
+
+`echopype-fm-db` (`src/echopype_fm_std/acoustic_db.py`) collects the per-RAW-file
+CSV outputs of all runs into one SQLite database for downstream analysis. It
+only needs pandas and PyYAML, so it can run on any analysis machine. Full
+schema, column mapping and example queries:
+[`documentation/acoustic_database_reference.md`](documentation/acoustic_database_reference.md).
+
+```bash
+# Add a platform's outputs (one run directory or any folder containing run
+# directories) and link the RAW files to metadatabase surveys.
+echopype-fm-db ingest --db acoustics.db --platform SAILOR2 \
+    --metadatabase data/positions/sailbuoy_metadatabase.db \
+    /mnt/BSP_NAS2_work/Acoustics_output_data/SLU_Sailor2/2026
+
+echopype-fm-db runs --db acoustics.db            # runs, file counts, unlinked files
+echopype-fm-db duplicates --db acoustics.db      # RAW files in >1 active run
+echopype-fm-db set-run-status --db acoustics.db --run-id 3 --status superseded \
+    --note "reprocessed with new bottom model"
+echopype-fm-db link-surveys --db acoustics.db \
+    --metadatabase data/positions/sailbuoy_metadatabase.db --all
+echopype-fm-db set-survey --db acoustics.db --survey-id SAILOR2_2026_007 FILE.raw
+```
+
+Ingestion is incremental: rerun the same command after new missions and only
+RAW files that are not yet stored for that run are added (`--replace` reloads
+them). Each RAW file is written in its own transaction, so an interrupted ingest
+can be rerun. A RAW file counts as finished when its `*_single_targets.csv`
+exists (the same completion marker `run-folder` uses), or its mask summary when
+target detection is disabled; files that failed mid-way are left out but their
+`ERROR` lines are kept in `processing_log`. `--platform` is required because
+the RAW file names do not reliably identify the platform.
+
+Tables (repeated per-row values are stored once):
+
+| Table | One row per | Source |
+| --- | --- | --- |
+| `platforms` | platform code (as in the metadatabase) | `--platform` |
+| `surveys` | survey window (first/last track point) | metadatabase `track_points` |
+| `processing_runs` | run directory + config hash; key settings as columns, full `config_yaml`; `status` | `config.yaml` |
+| `run_parameters` | run × flattened config key (`bottom.params.r0`) | `config.yaml` |
+| `processing_log` | log line, including failures | `processing.log` |
+| `raw_files` | RAW file × run: platform, `survey_id`, start/end time and position, mask summary, row counts, which CSVs existed | all CSVs |
+| `channels` | transducer channel + nominal frequency | target CSV |
+| `pings` | ping: `surface_range_m`, `bottom_range_m` | `boundary_lines/` |
+| `single_targets` | target (unknown new CSV columns go to `extra_json`) | `single_targets/` |
+| `echo_integration` | distance × depth cell | `integration/` |
+
+Analyse through the views, which join platform, survey, run and channel and
+include only runs with `status = 'active'`, so a reprocessed run marked
+`superseded` is not double counted: `v_raw_files`, `v_pings` (adds
+`surface_depth_m`/`bottom_depth_m` using the run's transducer depth),
+`v_single_targets` (adds `target_depth_m`), `v_echo_integration` and
+`v_survey_summary`. Times are UTC text, `YYYY-MM-DD HH:MM:SS.ffffff`.
+
+`survey_id` is the metadatabase's `track_points.survey_id`: a file is given the
+survey of the same platform whose time window overlaps it most
+(`survey_link_method = 'overlap'`), otherwise the nearest one within
+`--survey-tolerance-hours` (`'nearest'`), or a manual value (`'manual'`). To
+join track data directly:
+
+```python
+import sqlite3, pandas as pd
+
+con = sqlite3.connect("acoustics.db")
+con.execute("ATTACH 'data/positions/sailbuoy_metadatabase.db' AS meta")
+targets = pd.read_sql_query(
+    "SELECT * FROM v_single_targets WHERE platform = 'SAILOR2' AND survey_id = ?",
+    con, params=["SAILOR2_2026_007"],
+)
+```
+
 ## Development principle
 
 The stable internal interfaces should be:
