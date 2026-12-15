@@ -32,6 +32,7 @@ segmentation = [
 
 [project.scripts]
 echopype-fm = "echopype_fm_std.cli:main"
+echopype-fm-db = "echopype_fm_std.acoustic_db:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
