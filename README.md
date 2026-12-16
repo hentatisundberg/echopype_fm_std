@@ -767,8 +767,25 @@ follow the platform's latest stored point within the survey gap continue its
 survey. Survey IDs are `<PLATFORM>_<YEAR>_<NNN>`. Import all overlapping files
 of a period (e.g. both the A and D logger files) in **one** call: new points
 that are older than the platform's latest stored point start a new survey.
+Every line of the Sailbuoy files is also stored with **all** its columns:
+autopilot files (`SB…A…`, e.g. `SB1810A3.txt`) in `autopilot_log`, datalogger
+files (`SB…D…`, e.g. `SB2530D-2.txt`) in `datalogger_log`. Each logger keeps one
+table over time: a column that first appears in a newer file is added to the
+table, and columns a file does not have stay NULL. Rows are keyed by `platform`
+and `timestamp_utc` (same format as `track_points`) and carry `survey_id` and
+`source_file`; lines without a GPS fix are kept, with NULL position. For files
+not named `SB…A…`/`SB…D…`, pass `--log-type A` or `--log-type D` (or
+`--log-type none` to store positions only).
+
+```sql
+-- Datalogger sensors of one survey
+SELECT timestamp_utc, CTTemp, CTCond, ECO3_CHL FROM datalogger_log
+WHERE survey_id = 'SAILOR1_2026_003' ORDER BY timestamp_utc;
+```
+
 The `track_files` table lists every imported track file (path, size, SHA-256,
-time span, number of points and of new points, surveys, import time); list it
+time span, number of points and of new points, surveys, logger type and
+logger lines added, import time); list it
 with `echopype-fm-meta files --db … [--platform …]`. In a metadatabase built
 before this table existed, it is filled from `track_points.source_file` the
 first time the database is opened (path and checksum then stay empty until the

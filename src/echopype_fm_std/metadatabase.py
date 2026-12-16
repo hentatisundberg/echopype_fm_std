@@ -14,6 +14,12 @@ reference for *where* each platform was and *which survey* it belonged to:
     One row per imported track file: path, size, checksum, time span, number
     of points (and how many were new), the surveys its points belong to, and
     when it was imported. Re-importing a file updates its row.
+``autopilot_log`` / ``datalogger_log``
+    Every line of the Sailbuoy autopilot (``SB…A…``) and datalogger
+    (``SB…D…``) files with all their columns (velocity, heading, leak, CT,
+    WBT, ECO3, …), keyed by platform and ``timestamp_utc`` and tagged with
+    ``survey_id`` and ``source_file``. A column that first appears in a newer
+    file is added to the table; columns missing from a file stay NULL.
 ``survey_summary`` (view)
     One row per survey: start/end time, median position, distance and speed.
 
@@ -44,6 +50,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import re
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -99,10 +106,33 @@ CREATE TABLE IF NOT EXISTS track_files (
     n_points INTEGER,                 -- valid points in the file
     n_points_new INTEGER,             -- of these, not yet in the database at the last import
     survey_ids TEXT,                  -- comma-separated surveys of the file's points
+    log_type TEXT,                    -- A (autopilot_log), D (datalogger_log) or NULL
+    n_log_rows INTEGER,               -- lines with a valid time
+    n_log_rows_new INTEGER,           -- of these, added to the log table at the last import
     imported_at_utc TEXT NOT NULL,
     UNIQUE(platform, file_name)
 );
 """
+
+# Raw logger lines, one table per logger type. File columns are added on demand.
+LOG_TABLES = {"A": "autopilot_log", "D": "datalogger_log"}
+LOG_TABLE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS {table} (
+    id INTEGER PRIMARY KEY,
+    platform TEXT NOT NULL,
+    timestamp_utc TEXT NOT NULL,
+    survey_id TEXT,
+    source_file TEXT,
+    latitude REAL,
+    longitude REAL,
+    UNIQUE(platform, timestamp_utc)
+);
+CREATE INDEX IF NOT EXISTS idx_{table}_survey ON {table}(survey_id);
+"""
+LOG_BASE_COLUMNS = ("id", "platform", "timestamp_utc", "survey_id", "source_file",
+                    "latitude", "longitude")
+# Logger type from the file name: SB1810A3.txt -> A, SB2530D-2.txt -> D.
+_LOG_TYPE_FROM_NAME = re.compile(r"^SB\d+([AD])", re.IGNORECASE)
 
 # Points that do not come from a track file.
 _NOT_FILES = ("interpolated", "database_anchor")
@@ -219,9 +249,33 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(db_path)
     con.executescript(SCHEMA)
+    for table in LOG_TABLES.values():
+        con.executescript(LOG_TABLE_SCHEMA.format(table=table))
+    _add_missing_columns(
+        con,
+        "track_files",
+        {"log_type": "TEXT", "n_log_rows": "INTEGER", "n_log_rows_new": "INTEGER"},
+    )
     con.commit()
     _backfill_track_files(con)
     return con
+
+
+def _quote(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _table_columns(con: sqlite3.Connection, table: str) -> list[str]:
+    return [row[1] for row in con.execute(f"PRAGMA table_info({_quote(table)})")]
+
+
+def _add_missing_columns(con: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    """Add columns (name -> SQL type) that the table does not have yet."""
+    existing = {c.lower() for c in _table_columns(con, table)}
+    for name, sql_type in columns.items():
+        if name.lower() not in existing:
+            con.execute(f"ALTER TABLE {_quote(table)} ADD COLUMN {_quote(name)} {sql_type}")
+            existing.add(name.lower())
 
 
 def _backfill_track_files(con: sqlite3.Connection) -> None:
@@ -258,26 +312,46 @@ def refresh_survey_summary_view(con: sqlite3.Connection) -> None:
 
 
 def load_track_csv(path: Path) -> pd.DataFrame:
-    """Read one track file; the delimiter is detected and headers lower-cased."""
+    """Read one track file with its original headers (whitespace stripped).
+
+    The delimiter is detected. Empty columns pandas names ``Unnamed: n`` (from
+    trailing delimiters) are dropped, as are repeated headers.
+    """
     frame = pd.read_csv(path, sep=None, engine="python")
-    frame = frame.rename(columns={c: c.strip().lower() for c in frame.columns})
-    return frame.loc[:, ~frame.columns.duplicated()]
+    frame = frame.rename(columns={c: str(c).strip() for c in frame.columns})
+    unnamed = [c for c in frame.columns if c.startswith("Unnamed:") and frame[c].isna().all()]
+    frame = frame.drop(columns=unnamed)
+    lower = pd.Index([c.lower() for c in frame.columns])
+    return frame.loc[:, ~lower.duplicated()]
+
+
+def _required_columns(raw: pd.DataFrame, path: Path) -> dict[str, str]:
+    """Map time/lat/long (any case) to the file's own header names."""
+    by_lower = {c.lower(): c for c in raw.columns}
+    missing = {"time", "lat", "long"} - set(by_lower)
+    if missing:
+        raise ValueError(f"{path} is missing required columns: {sorted(missing)}")
+    return {key: by_lower[key] for key in ("time", "lat", "long")}
+
+
+def track_points_from_raw(raw: pd.DataFrame, path: Path, platform: str) -> pd.DataFrame:
+    """Valid points (time, lat, long) of one track file."""
+    cols = _required_columns(raw, path)
+    frame = pd.DataFrame(
+        {
+            "platform": platform,
+            "timestamp_utc": pd.to_datetime(raw[cols["time"]], utc=True, errors="coerce"),
+            "latitude": pd.to_numeric(raw[cols["lat"]], errors="coerce"),
+            "longitude": pd.to_numeric(raw[cols["long"]], errors="coerce"),
+            "source_file": Path(path).name,
+        }
+    )
+    return frame.dropna(subset=["timestamp_utc", "latitude", "longitude"])
 
 
 def read_track_file(path: Path, platform: str) -> pd.DataFrame:
     """Valid points (time, lat, long) of one track file."""
-    frame = load_track_csv(path)
-    missing = {"time", "lat", "long"} - set(frame.columns)
-    if missing:
-        raise ValueError(f"{path} is missing required columns: {sorted(missing)}")
-    frame = frame.rename(columns={"time": "timestamp_utc", "lat": "latitude", "long": "longitude"})
-    frame["timestamp_utc"] = pd.to_datetime(frame["timestamp_utc"], utc=True, errors="coerce")
-    frame["latitude"] = pd.to_numeric(frame["latitude"], errors="coerce")
-    frame["longitude"] = pd.to_numeric(frame["longitude"], errors="coerce")
-    frame["source_file"] = Path(path).name
-    frame["platform"] = platform
-    frame = frame.dropna(subset=["timestamp_utc", "latitude", "longitude"])
-    return frame[["platform", "timestamp_utc", "latitude", "longitude", "source_file"]]
+    return track_points_from_raw(load_track_csv(path), path, platform)
 
 
 def read_track_files(paths: Sequence[Path], platform: str) -> pd.DataFrame:
@@ -515,6 +589,121 @@ def write_track_points(con: sqlite3.Connection, frame: pd.DataFrame) -> int:
     return con.total_changes - before
 
 
+def detect_log_type(path: Path) -> str | None:
+    """'A' (autopilot) or 'D' (datalogger) from a Sailbuoy file name, else None."""
+    match = _LOG_TYPE_FROM_NAME.match(Path(path).name)
+    return match.group(1).upper() if match else None
+
+
+def logger_rows_from_raw(raw: pd.DataFrame, path: Path, platform: str) -> pd.DataFrame:
+    """All columns of a logger file, with the base columns of the log tables first.
+
+    Rows without a valid time are dropped; rows without a position are kept.
+    File columns whose names clash with a base column get a ``_file`` suffix.
+    """
+    cols = _required_columns(raw, path)
+    times = pd.to_datetime(raw[cols["time"]], utc=True, errors="coerce")
+    base = pd.DataFrame(
+        {
+            "platform": platform,
+            "timestamp_utc": times,
+            "source_file": Path(path).name,
+            "latitude": pd.to_numeric(raw[cols["lat"]], errors="coerce"),
+            "longitude": pd.to_numeric(raw[cols["long"]], errors="coerce"),
+        }
+    )
+    reserved = {c.lower() for c in LOG_BASE_COLUMNS}
+    rest = raw.drop(columns=list(cols.values()))
+    rest = rest.rename(columns={c: f"{c}_file" if c.lower() in reserved else c for c in rest})
+    frame = pd.concat([base, rest], axis=1)
+    frame = frame.dropna(subset=["timestamp_utc"])
+    frame = frame.drop_duplicates(subset=["timestamp_utc"], keep="first")
+    frame["timestamp_utc"] = format_timestamp_utc(frame["timestamp_utc"])
+    return frame.reset_index(drop=True)
+
+
+def _sql_type(values: pd.Series) -> str:
+    """NUMERIC when every value is a number (keeps integers as integers), else TEXT."""
+    present = values.dropna()
+    if present.empty or pd.api.types.is_numeric_dtype(present):
+        return "NUMERIC"
+    numeric = pd.to_numeric(present, errors="coerce")
+    return "NUMERIC" if numeric.notna().all() else "TEXT"
+
+
+def _sql_value(value):
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return None
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, np.bool_):
+        return int(value)
+    return value
+
+
+def write_logger_rows(con: sqlite3.Connection, table: str, frame: pd.DataFrame) -> int:
+    """Insert logger lines not stored yet; add columns the table does not have."""
+    if frame.empty:
+        return 0
+    existing = {c.lower() for c in _table_columns(con, table)}
+    new_columns = {c: _sql_type(frame[c]) for c in frame.columns if c.lower() not in existing}
+    rows = [
+        tuple(_sql_value(v) for v in row)
+        for row in frame.astype(object).itertuples(index=False, name=None)
+    ]
+    with con:
+        _add_missing_columns(con, table, new_columns)
+        before = con.total_changes
+        con.executemany(
+            f"INSERT OR IGNORE INTO {_quote(table)} "
+            f"({', '.join(_quote(c) for c in frame.columns)}) "
+            f"VALUES ({', '.join('?' for _ in frame.columns)})",
+            rows,
+        )
+    return con.total_changes - before
+
+
+def assign_log_surveys(con: sqlite3.Connection, platform: str) -> int:
+    """Set ``survey_id`` of logger lines inside a survey's time span (first to last point)."""
+    windows = pd.read_sql_query(
+        "SELECT survey_id, MIN(timestamp_utc) AS t0, MAX(timestamp_utc) AS t1 "
+        "FROM track_points WHERE platform = ? AND survey_id IS NOT NULL GROUP BY survey_id",
+        con,
+        params=(platform,),
+    )
+    if windows.empty:
+        return 0
+    windows = windows.sort_values("t0").reset_index(drop=True)
+    updated = 0
+    for table in LOG_TABLES.values():
+        rows = pd.read_sql_query(
+            f"SELECT id, timestamp_utc FROM {table} "
+            "WHERE platform = ? AND survey_id IS NULL ORDER BY timestamp_utc",
+            con,
+            params=(platform,),
+        )
+        if rows.empty:
+            continue
+        # ISO-8601 'Z' strings sort like times: take the last survey starting before each line.
+        index = np.searchsorted(windows["t0"].to_numpy(), rows["timestamp_utc"].to_numpy(),
+                                side="right") - 1
+        valid = index >= 0
+        inside = np.zeros(len(rows), dtype=bool)
+        inside[valid] = (
+            rows["timestamp_utc"].to_numpy()[valid] <= windows["t1"].to_numpy()[index[valid]]
+        )
+        updates = [
+            (windows.at[i, "survey_id"], int(row_id))
+            for row_id, i in zip(rows["id"][inside], index[inside])
+        ]
+        with con:
+            con.executemany(f"UPDATE {table} SET survey_id = ? WHERE id = ?", updates)
+        updated += len(updates)
+    return updated
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -529,12 +718,14 @@ def record_track_files(
     paths: Sequence[Path],
     frames: Sequence[pd.DataFrame],
     new_points: pd.DataFrame,
+    log_info: Sequence[tuple[str | None, int | None, int | None]] | None = None,
 ) -> None:
     """Insert or update one ``track_files`` row per file of this import."""
     new_counts = new_points["source_file"].value_counts()
     now = utc_now_string()
     rows = []
-    for path, frame in zip(paths, frames):
+    log_info = log_info or [(None, None, None)] * len(paths)
+    for path, frame, (log_type, n_log, n_log_new) in zip(paths, frames, log_info):
         name = path.name
         surveys = con.execute(
             "SELECT GROUP_CONCAT(DISTINCT survey_id) FROM track_points "
@@ -554,6 +745,9 @@ def record_track_files(
                 len(frame),
                 int(new_counts.get(name, 0)),
                 surveys,
+                log_type,
+                n_log,
+                n_log_new,
                 now,
             )
         )
@@ -562,8 +756,9 @@ def record_track_files(
             """
             INSERT INTO track_files (platform, file_name, file_path, file_size_bytes,
                 file_sha256, first_timestamp_utc, last_timestamp_utc, n_points,
-                n_points_new, survey_ids, imported_at_utc)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                n_points_new, survey_ids, log_type, n_log_rows, n_log_rows_new,
+                imported_at_utc)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(platform, file_name) DO UPDATE SET
                 file_path = excluded.file_path,
                 file_size_bytes = excluded.file_size_bytes,
@@ -573,6 +768,9 @@ def record_track_files(
                 n_points = excluded.n_points,
                 n_points_new = excluded.n_points_new,
                 survey_ids = excluded.survey_ids,
+                log_type = excluded.log_type,
+                n_log_rows = excluded.n_log_rows,
+                n_log_rows_new = excluded.n_log_rows_new,
                 imported_at_utc = excluded.imported_at_utc
             """,
             rows,
@@ -586,6 +784,8 @@ class TrackImportReport:
     rows_inserted: int = 0
     surveys: list[str] = field(default_factory=list)
     continued_survey: str | None = None
+    log_rows_inserted: dict[str, int] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
     def __str__(self) -> str:
         lines = [
@@ -597,6 +797,9 @@ class TrackImportReport:
             lines.append(f"Continued survey:             {self.continued_survey}")
         if self.surveys:
             lines.append(f"Surveys touched:              {', '.join(self.surveys)}")
+        for table, n in self.log_rows_inserted.items():
+            lines.append(f"Rows added to {table + ':':<16}{n}")
+        lines += [f"WARNING: {w}" for w in self.warnings]
         return "\n".join(lines)
 
 
@@ -608,14 +811,35 @@ def import_tracks(
     survey_gap_days: float = SURVEY_GAP_DAYS,
     interpolation_seconds: int = DEFAULT_INTERPOLATION_SECONDS,
     max_interpolation_hours: float = DEFAULT_MAX_INTERPOLATION_HOURS,
+    log_type: str = "auto",
 ) -> TrackImportReport:
-    """Add the GPS points in ``track_files`` for ``platform`` to the metadatabase."""
+    """Add the files in ``track_files`` for ``platform`` to the metadatabase.
+
+    GPS points go to ``track_points``; every line with all its columns goes to
+    ``autopilot_log`` or ``datalogger_log``. ``log_type`` is 'auto' (from the
+    file name), 'A', 'D' or 'none' (positions only).
+    """
+    log_type = log_type.upper()
+    if log_type not in ("AUTO", "A", "D", "NONE"):
+        raise ValueError("log_type must be 'auto', 'A', 'D' or 'none'")
     if not platform or not platform.strip():
         raise ValueError("platform must be a non-empty string")
     report = TrackImportReport()
     paths = [Path(p) for p in track_files]
-    frames = [read_track_file(p, platform) for p in paths]
+    raws = [load_track_csv(p) for p in paths]
+    frames = [track_points_from_raw(raw, p, platform) for raw, p in zip(raws, paths)]
     incoming = combine_track_frames(frames)
+    types: list[str | None] = []
+    for p in paths:
+        kind = detect_log_type(p) if log_type == "AUTO" else log_type
+        if kind == "NONE":
+            kind = None
+        elif kind is None:
+            report.warnings.append(
+                f"{p.name}: logger type not recognised from the name; only positions stored "
+                "(use --log-type A or D)"
+            )
+        types.append(kind)
     report.rows_read = len(incoming)
     con = connect(db_path)
     try:
@@ -631,7 +855,18 @@ def import_tracks(
                 assigned, anchor, interpolation_seconds, max_interpolation_hours
             )
             report.rows_inserted = write_track_points(con, prepared)
-        record_track_files(con, platform, paths, frames, new)
+        log_info = []
+        for raw, p, kind in zip(raws, paths, types):
+            if kind is None:
+                log_info.append((None, None, None))
+                continue
+            rows = logger_rows_from_raw(raw, p, platform)
+            table = LOG_TABLES[kind]
+            added = write_logger_rows(con, table, rows)
+            report.log_rows_inserted[table] = report.log_rows_inserted.get(table, 0) + added
+            log_info.append((kind, len(rows), added))
+        assign_log_surveys(con, platform)
+        record_track_files(con, platform, paths, frames, new, log_info)
         refresh_survey_summary_view(con)
     finally:
         con.close()
@@ -657,7 +892,8 @@ def track_files(db_path: str | Path, platform: str | None = None) -> pd.DataFram
     try:
         query = (
             "SELECT platform, file_name, first_timestamp_utc, last_timestamp_utc, n_points, "
-            "n_points_new, imported_at_utc, file_path, survey_ids FROM track_files"
+            "n_points_new, log_type, n_log_rows, n_log_rows_new, imported_at_utc, file_path, "
+            "survey_ids FROM track_files"
         )
         params: tuple = ()
         if platform:
@@ -697,6 +933,13 @@ def _parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_INTERPOLATION_HOURS,
         help="Do not interpolate across gaps longer than this",
     )
+    imp.add_argument(
+        "--log-type",
+        choices=["auto", "A", "D", "none"],
+        default="auto",
+        help="Logger table for all columns: auto (from SB…A…/SB…D… file names), "
+        "A = autopilot_log, D = datalogger_log, none = positions only",
+    )
 
     surveys = sub.add_parser("surveys", help="List surveys (survey_summary view)")
     surveys.add_argument("--db", required=True)
@@ -718,6 +961,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             survey_gap_days=args.survey_gap_days,
             interpolation_seconds=args.interpolation_seconds,
             max_interpolation_hours=args.max_interpolation_hours,
+            log_type=args.log_type,
         )
         print(report)
     elif args.command == "surveys":

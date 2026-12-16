@@ -176,3 +176,102 @@ def test_track_files_backfilled_for_existing_database(tmp_path):
     assert files.file_name.tolist() == ["A.txt"]
     assert files.iloc[0][["n_points", "survey_ids"]].tolist() == [2, "SAILOR1_2026_001"]
     assert files.iloc[0].file_path is None
+
+
+def _logger_file(path: Path, rows: list[dict]) -> Path:
+    # Sailbuoy exports: tab-separated with a trailing tab on every line.
+    frame = pd.DataFrame(rows)
+    text = "\t".join(frame.columns) + "\t\n"
+    for row in frame.itertuples(index=False):
+        text += "\t".join("" if pd.isna(v) else str(v) for v in row) + "\t\n"
+    path.write_text(text)
+    return path
+
+
+def _log(db: Path, table: str) -> pd.DataFrame:
+    with sqlite3.connect(db) as con:
+        return pd.read_sql_query(f"SELECT * FROM {table} ORDER BY timestamp_utc", con)
+
+
+def test_logger_columns_go_to_one_table_per_logger_type(tmp_path):
+    db = tmp_path / "meta.db"
+    a_old = _logger_file(
+        tmp_path / "SB1810A.txt",
+        [
+            {"Time": "2026-06-01 10:00:00", "Lat": 56.0, "Long": 17.0, "Vel": 0.3, "Leak": 0},
+            {"Time": "2026-06-01 10:05:00", "Lat": 56.01, "Long": 17.0, "Vel": 0.4, "Leak": 1},
+        ],
+    )
+    d = _logger_file(
+        tmp_path / "SB1810D.txt",
+        [
+            {"Time": "2026-06-01 10:01:00", "Lat": 56.0, "Long": 17.0, "CTTemp": 12.5,
+             "WBT_Status": 9},
+            {"Time": "2026-06-01 10:02:00", "Lat": None, "Long": None, "CTTemp": 12.4,
+             "WBT_Status": 9},
+        ],
+    )
+    report = metadatabase.import_tracks(db, [a_old, d], "SAILOR1")
+    assert report.log_rows_inserted == {"autopilot_log": 2, "datalogger_log": 2}
+    assert not report.warnings
+
+    # A newer autopilot file: Vel was dropped, Velocity and a text column appeared.
+    a_new = _logger_file(
+        tmp_path / "SB1810A3.txt",
+        [
+            {"Time": "2026-06-01 10:10:00", "Lat": 56.02, "Long": 17.0, "Velocity": 0.5,
+             "Leak": 0, "Mode": "auto"},
+        ],
+    )
+    metadatabase.import_tracks(db, [a_new], "SAILOR1")
+
+    auto = _log(db, "autopilot_log")
+    assert auto.columns.tolist() == [
+        "id", "platform", "timestamp_utc", "survey_id", "source_file", "latitude",
+        "longitude", "Vel", "Leak", "Velocity", "Mode",
+    ]
+    assert auto.Vel.tolist()[:2] == [0.3, 0.4] and pd.isna(auto.Vel.iloc[2])
+    assert auto.Velocity.isna().tolist() == [True, True, False]
+    assert auto.Mode.iloc[2] == "auto"
+    assert auto.survey_id.tolist() == ["SAILOR1_2026_001"] * 3
+    assert auto.source_file.tolist() == ["SB1810A.txt"] * 2 + ["SB1810A3.txt"]
+
+    logger = _log(db, "datalogger_log")
+    assert logger.CTTemp.tolist() == [12.5, 12.4]
+    assert pd.isna(logger.latitude.iloc[1])  # lines without a fix are kept
+    assert logger.survey_id.tolist() == ["SAILOR1_2026_001"] * 2
+    with sqlite3.connect(db) as con:
+        types = dict(con.execute(
+            "SELECT name, type FROM pragma_table_info('autopilot_log')"
+        ).fetchall())
+        assert con.execute("SELECT typeof(Leak) FROM autopilot_log LIMIT 1").fetchone() == (
+            "integer",
+        )
+    assert (types["Velocity"], types["Mode"]) == ("NUMERIC", "TEXT")
+
+    files = _files(db).set_index("file_name")
+    assert files.loc["SB1810D.txt", ["log_type", "n_log_rows", "n_log_rows_new"]].tolist() == [
+        "D", 2, 2
+    ]
+    assert files.loc["SB1810D.txt", "n_points"] == 1  # one line had no position
+
+    # Re-importing adds nothing.
+    again = metadatabase.import_tracks(db, [a_old, d, a_new], "SAILOR1")
+    assert again.log_rows_inserted == {"autopilot_log": 0, "datalogger_log": 0}
+    assert len(_log(db, "autopilot_log")) == 3
+
+
+def test_log_type_override_and_unrecognised_names(tmp_path):
+    db = tmp_path / "meta.db"
+    rows = [{"Time": "2026-06-01 10:00:00", "Lat": 56.0, "Long": 17.0, "X": 1}]
+    odd = _logger_file(tmp_path / "glider_track.txt", rows)
+
+    report = metadatabase.import_tracks(db, [odd], "VOTO_WBT1")
+    assert "glider_track.txt" in report.warnings[0]
+    assert report.log_rows_inserted == {}
+    assert len(_points(db)) == 1
+
+    report = metadatabase.import_tracks(db, [odd], "VOTO_WBT1", log_type="D")
+    assert report.log_rows_inserted == {"datalogger_log": 1}
+    assert metadatabase.detect_log_type(Path("SB2530D-2.txt")) == "D"
+    assert metadatabase.detect_log_type(Path("sb2017a.txt")) == "A"
