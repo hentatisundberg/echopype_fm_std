@@ -10,6 +10,10 @@ reference for *where* each platform was and *which survey* it belonged to:
     (``source_file``). ``navigation.py`` reads this table to add positions to
     RAW files, and ``acoustic_db.py`` reads it to link every RAW file to a
     survey.
+``track_files``
+    One row per imported track file: path, size, checksum, time span, number
+    of points (and how many were new), the surveys its points belong to, and
+    when it was imported. Re-importing a file updates its row.
 ``survey_summary`` (view)
     One row per survey: start/end time, median position, distance and speed.
 
@@ -39,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -81,7 +86,26 @@ CREATE TABLE IF NOT EXISTS track_points (
     UNIQUE(platform, timestamp_utc)
 );
 CREATE INDEX IF NOT EXISTS idx_track_points_survey ON track_points(survey_id);
+
+CREATE TABLE IF NOT EXISTS track_files (
+    id INTEGER PRIMARY KEY,
+    platform TEXT NOT NULL,
+    file_name TEXT NOT NULL,          -- = track_points.source_file
+    file_path TEXT,                   -- absolute path at the last import
+    file_size_bytes INTEGER,
+    file_sha256 TEXT,                 -- changes when the file content changes
+    first_timestamp_utc TEXT,
+    last_timestamp_utc TEXT,
+    n_points INTEGER,                 -- valid points in the file
+    n_points_new INTEGER,             -- of these, not yet in the database at the last import
+    survey_ids TEXT,                  -- comma-separated surveys of the file's points
+    imported_at_utc TEXT NOT NULL,
+    UNIQUE(platform, file_name)
+);
 """
+
+# Points that do not come from a track file.
+_NOT_FILES = ("interpolated", "database_anchor")
 
 # Distance only counts steps below 2 m/s: faster steps are GPS jumps or tows.
 SURVEY_SUMMARY_VIEW = """
@@ -196,7 +220,32 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     con = sqlite3.connect(db_path)
     con.executescript(SCHEMA)
     con.commit()
+    _backfill_track_files(con)
     return con
+
+
+def _backfill_track_files(con: sqlite3.Connection) -> None:
+    """List files already imported (e.g. before ``track_files`` existed).
+
+    Runs only while ``track_files`` is empty. Path, size and checksum are
+    unknown for such files and stay NULL until the file is imported again.
+    """
+    if con.execute("SELECT 1 FROM track_files LIMIT 1").fetchone():
+        return
+    with con:
+        con.execute(
+            f"""
+            INSERT INTO track_files (platform, file_name, first_timestamp_utc,
+                last_timestamp_utc, n_points, n_points_new, survey_ids, imported_at_utc)
+            SELECT platform, source_file, MIN(timestamp_utc), MAX(timestamp_utc),
+                COUNT(*), COUNT(*), GROUP_CONCAT(DISTINCT survey_id),
+                COALESCE(MIN(created_at), '{utc_now_string()}')
+            FROM track_points
+            WHERE is_interpolated = 0 AND source_file IS NOT NULL
+                AND source_file NOT IN {_NOT_FILES}
+            GROUP BY platform, source_file
+            """
+        )
 
 
 def refresh_survey_summary_view(con: sqlite3.Connection) -> None:
@@ -215,26 +264,28 @@ def load_track_csv(path: Path) -> pd.DataFrame:
     return frame.loc[:, ~frame.columns.duplicated()]
 
 
+def read_track_file(path: Path, platform: str) -> pd.DataFrame:
+    """Valid points (time, lat, long) of one track file."""
+    frame = load_track_csv(path)
+    missing = {"time", "lat", "long"} - set(frame.columns)
+    if missing:
+        raise ValueError(f"{path} is missing required columns: {sorted(missing)}")
+    frame = frame.rename(columns={"time": "timestamp_utc", "lat": "latitude", "long": "longitude"})
+    frame["timestamp_utc"] = pd.to_datetime(frame["timestamp_utc"], utc=True, errors="coerce")
+    frame["latitude"] = pd.to_numeric(frame["latitude"], errors="coerce")
+    frame["longitude"] = pd.to_numeric(frame["longitude"], errors="coerce")
+    frame["source_file"] = Path(path).name
+    frame["platform"] = platform
+    frame = frame.dropna(subset=["timestamp_utc", "latitude", "longitude"])
+    return frame[["platform", "timestamp_utc", "latitude", "longitude", "source_file"]]
+
+
 def read_track_files(paths: Sequence[Path], platform: str) -> pd.DataFrame:
     """Combine track files into one frame sorted by time, one row per timestamp."""
-    frames = []
-    for path in paths:
-        frame = load_track_csv(path)
-        missing = {"time", "lat", "long"} - set(frame.columns)
-        if missing:
-            raise ValueError(f"{path} is missing required columns: {sorted(missing)}")
-        frame = frame.rename(
-            columns={"time": "timestamp_utc", "lat": "latitude", "long": "longitude"}
-        )
-        frame["timestamp_utc"] = pd.to_datetime(frame["timestamp_utc"], utc=True, errors="coerce")
-        frame["latitude"] = pd.to_numeric(frame["latitude"], errors="coerce")
-        frame["longitude"] = pd.to_numeric(frame["longitude"], errors="coerce")
-        frame["source_file"] = Path(path).name
-        frame["platform"] = platform
-        frame = frame.dropna(subset=["timestamp_utc", "latitude", "longitude"])
-        frames.append(
-            frame[["platform", "timestamp_utc", "latitude", "longitude", "source_file"]]
-        )
+    return combine_track_frames([read_track_file(Path(p), platform) for p in paths])
+
+
+def combine_track_frames(frames: Sequence[pd.DataFrame]) -> pd.DataFrame:
     if not frames:
         return pd.DataFrame(
             columns=["platform", "timestamp_utc", "latitude", "longitude", "source_file"]
@@ -464,6 +515,70 @@ def write_track_points(con: sqlite3.Connection, frame: pd.DataFrame) -> int:
     return con.total_changes - before
 
 
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def record_track_files(
+    con: sqlite3.Connection,
+    platform: str,
+    paths: Sequence[Path],
+    frames: Sequence[pd.DataFrame],
+    new_points: pd.DataFrame,
+) -> None:
+    """Insert or update one ``track_files`` row per file of this import."""
+    new_counts = new_points["source_file"].value_counts()
+    now = utc_now_string()
+    rows = []
+    for path, frame in zip(paths, frames):
+        name = path.name
+        surveys = con.execute(
+            "SELECT GROUP_CONCAT(DISTINCT survey_id) FROM track_points "
+            "WHERE platform = ? AND source_file = ? AND is_interpolated = 0",
+            (platform, name),
+        ).fetchone()[0]
+        times = frame["timestamp_utc"]
+        rows.append(
+            (
+                platform,
+                name,
+                str(path.resolve()),
+                path.stat().st_size,
+                _sha256(path),
+                times.min().strftime(TIMESTAMP_FORMAT) if len(times) else None,
+                times.max().strftime(TIMESTAMP_FORMAT) if len(times) else None,
+                len(frame),
+                int(new_counts.get(name, 0)),
+                surveys,
+                now,
+            )
+        )
+    with con:
+        con.executemany(
+            """
+            INSERT INTO track_files (platform, file_name, file_path, file_size_bytes,
+                file_sha256, first_timestamp_utc, last_timestamp_utc, n_points,
+                n_points_new, survey_ids, imported_at_utc)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(platform, file_name) DO UPDATE SET
+                file_path = excluded.file_path,
+                file_size_bytes = excluded.file_size_bytes,
+                file_sha256 = excluded.file_sha256,
+                first_timestamp_utc = excluded.first_timestamp_utc,
+                last_timestamp_utc = excluded.last_timestamp_utc,
+                n_points = excluded.n_points,
+                n_points_new = excluded.n_points_new,
+                survey_ids = excluded.survey_ids,
+                imported_at_utc = excluded.imported_at_utc
+            """,
+            rows,
+        )
+
+
 @dataclass
 class TrackImportReport:
     rows_read: int = 0
@@ -498,7 +613,9 @@ def import_tracks(
     if not platform or not platform.strip():
         raise ValueError("platform must be a non-empty string")
     report = TrackImportReport()
-    incoming = read_track_files([Path(p) for p in track_files], platform)
+    paths = [Path(p) for p in track_files]
+    frames = [read_track_file(p, platform) for p in paths]
+    incoming = combine_track_frames(frames)
     report.rows_read = len(incoming)
     con = connect(db_path)
     try:
@@ -514,6 +631,7 @@ def import_tracks(
                 assigned, anchor, interpolation_seconds, max_interpolation_hours
             )
             report.rows_inserted = write_track_points(con, prepared)
+        record_track_files(con, platform, paths, frames, new)
         refresh_survey_summary_view(con)
     finally:
         con.close()
@@ -530,6 +648,24 @@ def survey_summary(db_path: str | Path, platform: str | None = None) -> pd.DataF
             query += " WHERE platform = ?"
             params = (platform,)
         return pd.read_sql_query(query + " ORDER BY platform, start_time", con, params=params)
+    finally:
+        con.close()
+
+
+def track_files(db_path: str | Path, platform: str | None = None) -> pd.DataFrame:
+    con = connect(db_path)
+    try:
+        query = (
+            "SELECT platform, file_name, first_timestamp_utc, last_timestamp_utc, n_points, "
+            "n_points_new, imported_at_utc, file_path, survey_ids FROM track_files"
+        )
+        params: tuple = ()
+        if platform:
+            query += " WHERE platform = ?"
+            params = (platform,)
+        return pd.read_sql_query(
+            query + " ORDER BY platform, first_timestamp_utc", con, params=params
+        )
     finally:
         con.close()
 
@@ -565,6 +701,10 @@ def _parser() -> argparse.ArgumentParser:
     surveys = sub.add_parser("surveys", help="List surveys (survey_summary view)")
     surveys.add_argument("--db", required=True)
     surveys.add_argument("--platform")
+
+    files = sub.add_parser("files", help="List imported track files (track_files table)")
+    files.add_argument("--db", required=True)
+    files.add_argument("--platform")
     return parser
 
 
@@ -584,6 +724,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         pd.set_option("display.width", 200)
         pd.set_option("display.max_columns", 20)
         print(survey_summary(args.db, args.platform).to_string(index=False))
+    elif args.command == "files":
+        pd.set_option("display.width", 250)
+        pd.set_option("display.max_columns", 20)
+        pd.set_option("display.max_colwidth", 60)
+        print(track_files(args.db, args.platform).to_string(index=False))
     return 0
 
 

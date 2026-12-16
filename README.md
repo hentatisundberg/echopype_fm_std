@@ -767,8 +767,12 @@ follow the platform's latest stored point within the survey gap continue its
 survey. Survey IDs are `<PLATFORM>_<YEAR>_<NNN>`. Import all overlapping files
 of a period (e.g. both the A and D logger files) in **one** call: new points
 that are older than the platform's latest stored point start a new survey.
-`track_points.source_file` records the file each point came from, and the
-`survey_summary` view gives one row per survey.
+The `track_files` table lists every imported track file (path, size, SHA-256,
+time span, number of points and of new points, surveys, import time); list it
+with `echopype-fm-meta files --db … [--platform …]`. In a metadatabase built
+before this table existed, it is filled from `track_points.source_file` the
+first time the database is opened (path and checksum then stay empty until the
+file is imported again). The `survey_summary` view gives one row per survey.
 
 To rebuild the metadatabase from scratch, start from a new file and import
 all track files of a platform in one call per platform. The survey numbering
