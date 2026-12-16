@@ -185,3 +185,15 @@ def test_link_surveys_uses_tolerance(tmp_path):
         acoustic_db.set_survey(con, "MANUAL_1", [f"{STEM}.raw"])
         row = con.execute("SELECT survey_id, survey_link_method FROM raw_files").fetchone()
     assert row == ("MANUAL_1", "manual")
+
+
+def test_metadatabase_path_is_remembered(tmp_path):
+    db = tmp_path / "acoustics.db"
+    meta = _make_metadatabase(tmp_path / "meta.db")
+    _make_run(tmp_path / "nas", "amber-47")
+    acoustic_db.ingest(db, [tmp_path / "nas" / "amber-47"], "SAILOR2", metadatabase=meta)
+
+    _make_run(tmp_path / "nas2", "birch-12")
+    acoustic_db.ingest(db, [tmp_path / "nas2"], "SAILOR2")  # no metadatabase given
+    surveys = _query(db, "SELECT run_id, survey_id FROM raw_files ORDER BY run_id")
+    assert surveys["survey_id"].tolist() == ["SAILOR2_2026_007"] * 2

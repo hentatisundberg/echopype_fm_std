@@ -216,6 +216,11 @@ platform**:
    `--survey-tolerance-hours` (default 1) → `'nearest'`;
 3. otherwise leave `survey_id` NULL.
 
+The metadatabase is maintained with `echopype-fm-meta import-tracks` (see
+the README, "Navigation database"). The acoustic database remembers the last
+metadatabase path in `db_info.metadatabase_path`, so `ingest` and
+`link-surveys` without `--metadatabase` use it.
+
 `ingest --metadatabase` links only new, unlinked files. `link-surveys` links
 unlinked files; with `--all` it relinks every file (e.g. after surveys were
 redefined in the metadatabase), which also overwrites manual links.
@@ -266,7 +271,8 @@ for comparison.
 
 **New platform.** Ingest with its `--platform` code; nothing else changes.
 
-**Metadatabase updated.** Run `link-surveys` (add `--all` if existing survey
+**Metadatabase updated.** Import the new tracks with `echopype-fm-meta
+import-tracks`, then run `link-surveys` (add `--all` if existing survey
 definitions changed).
 
 ## 6. Example queries
@@ -328,4 +334,4 @@ FROM v_raw_files WHERE survey_id IS NULL;
   with a newer schema version.
 - `*.db` files are git-ignored; keep the database on the NAS or another backed
   up location.
-- Tests: `tests/unit/test_acoustic_db.py`.
+- Tests: `tests/unit/test_acoustic_db.py`, `tests/unit/test_metadatabase.py`.

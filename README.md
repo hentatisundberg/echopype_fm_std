@@ -432,9 +432,9 @@ to `processing.log` in the batch output directory:
 
 ```bash
 
-# Copy recent version of metadatabase
-cp ../echoedge2/metadatabase/sailbuoy_metadatabase.db data/sailbuoy_m
-etadatabase.db
+# Update the metadatabase with new GPS tracks first (see "Navigation database")
+echopype-fm-meta import-tracks --db data/sailbuoy_metadatabase.db \
+  --platform SAILOR1 SB1810A3.txt SB1810D3.txt
 
 echopype-fm run-folder \
   --raw-dir ../../../../../mnt/BSP_NAS2/Acoustics/SLU_Sailor1/Raw_data/2026 \
@@ -745,6 +745,45 @@ Commit `requirements.lock.txt` once the exact environment has been validated; it
 
 ## Navigation database
 
+The navigation database (the "metadatabase", e.g.
+`data/positions/sailbuoy_metadatabase.db`) holds the GPS track and survey IDs
+of every platform. It is maintained with `echopype-fm-meta`
+(`src/echopype_fm_std/metadatabase.py`, moved here from
+`echoedge2/metadatabase/import_tracks.py`):
+
+```bash
+# Add GPS track files (time, lat, long; tab- or comma-separated) for one platform.
+echopype-fm-meta import-tracks --db data/positions/sailbuoy_metadatabase.db \
+    --platform SAILOR1 SB1810A3.txt SB1810D3.txt
+#   --survey-gap-days 3          gap that starts a new survey
+#   --interpolation-seconds 60   0 keeps measured points only
+#   --max-interpolation-hours 2  never interpolate across longer gaps
+
+echopype-fm-meta surveys --db data/positions/sailbuoy_metadatabase.db [--platform SAILOR1]
+```
+
+Imports are incremental: points already stored are skipped, and points that
+follow the platform's latest stored point within the survey gap continue its
+survey. Survey IDs are `<PLATFORM>_<YEAR>_<NNN>`. Import all overlapping files
+of a period (e.g. both the A and D logger files) in **one** call: new points
+that are older than the platform's latest stored point start a new survey.
+`track_points.source_file` records the file each point came from, and the
+`survey_summary` view gives one row per survey.
+
+To rebuild the metadatabase from scratch, start from a new file and import
+all track files of a platform in one call per platform. The survey numbering
+is then deterministic and independent of import order:
+
+```bash
+echopype-fm-meta import-tracks --db data/positions/sailbuoy_metadatabase_new.db \
+    --platform SAILOR1 tracks/SAILOR1/*.txt
+echopype-fm-meta import-tracks --db data/positions/sailbuoy_metadatabase_new.db \
+    --platform SAILOR2 tracks/SAILOR2/*.txt
+# ... then replace the old file and relink the acoustic database:
+echopype-fm-db link-surveys --db acoustics.db \
+    --metadatabase data/positions/sailbuoy_metadatabase.db --all
+```
+
 Expected schema:
 
 ```sql
@@ -790,7 +829,8 @@ schema, column mapping and example queries:
 
 ```bash
 # Add a platform's outputs (one run directory or any folder containing run
-# directories) and link the RAW files to metadatabase surveys.
+# directories) and link the RAW files to metadatabase surveys. The
+# metadatabase path is remembered, so later ingests can leave it out.
 echopype-fm-db ingest --db acoustics.db --platform SAILOR2 \
     --metadatabase data/positions/sailbuoy_metadatabase.db \
     /mnt/BSP_NAS2_work/Acoustics_output_data/SLU_Sailor2/2026

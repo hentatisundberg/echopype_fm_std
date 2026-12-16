@@ -480,6 +480,20 @@ def create_schema(con: sqlite3.Connection) -> None:
         )
 
 
+def stored_metadatabase(con: sqlite3.Connection) -> Path | None:
+    """Metadatabase path remembered from an earlier ingest or link-surveys call."""
+    row = con.execute("SELECT value FROM db_info WHERE key = 'metadatabase_path'").fetchone()
+    return Path(row[0]) if row and row[0] else None
+
+
+def remember_metadatabase(con: sqlite3.Connection, metadatabase: str | Path) -> None:
+    with con:
+        con.execute(
+            "INSERT OR REPLACE INTO db_info(key, value) VALUES ('metadatabase_path', ?)",
+            (str(Path(metadatabase).resolve()),),
+        )
+
+
 def ensure_platform(
     con: sqlite3.Connection, platform: str, description: str | None = None
 ) -> None:
@@ -886,10 +900,23 @@ def ingest(
     folder, e.g. ``.../SLU_Sailor2/2026``. RAW files already stored for the
     same run are skipped unless ``replace`` is true. Each RAW file is written in
     its own transaction, so an interrupted ingest can simply be rerun.
+
+    New RAW files are linked to surveys from ``metadatabase``. Without one, the
+    metadatabase used last time (stored in ``db_info``) is used, if it exists.
     """
     report = IngestReport()
     run_dirs = find_run_directories(paths)
     with connect(db_path) as con:
+        if metadatabase is not None:
+            remember_metadatabase(con, metadatabase)
+        else:
+            stored = stored_metadatabase(con)
+            if stored is not None and stored.exists():
+                metadatabase = stored
+            elif stored is not None:
+                report.warnings.append(
+                    f"Stored metadatabase {stored} not found; surveys not linked"
+                )
         with con:
             ensure_platform(con, platform)
         for run_path in run_dirs:
@@ -1009,6 +1036,7 @@ def link_surveys(
     platforms = list(platforms) if platforms is not None else None
     if metadatabase is not None:
         import_surveys(con, metadatabase, platforms)
+        remember_metadatabase(con, metadatabase)
     surveys = pd.read_sql_query(
         "SELECT survey_id, platform, start_time_utc, end_time_utc FROM surveys", con
     )
@@ -1133,13 +1161,16 @@ def _parser() -> argparse.ArgumentParser:
     ing.add_argument("--platform", required=True, help="Platform code, e.g. SAILOR2")
     ing.add_argument("paths", nargs="+", help="Run directories or parent folders")
     ing.add_argument("--replace", action="store_true", help="Re-ingest RAW files already stored")
-    ing.add_argument("--metadatabase", help="Link new RAW files to surveys in this database")
+    ing.add_argument(
+        "--metadatabase",
+        help="Link new RAW files to surveys in this database (default: the one used last time)",
+    )
     ing.add_argument("--survey-tolerance-hours", type=float, default=1.0)
     ing.add_argument("--quiet", action="store_true")
 
     link = sub.add_parser("link-surveys", help="(Re)assign survey_id from the metadatabase")
     link.add_argument("--db", required=True)
-    link.add_argument("--metadatabase", required=True)
+    link.add_argument("--metadatabase", help="Default: the one used last time")
     link.add_argument("--platform", action="append", help="Limit to platform (repeatable)")
     link.add_argument("--all", action="store_true", help="Relink files that have a survey_id")
     link.add_argument("--survey-tolerance-hours", type=float, default=1.0)
@@ -1192,9 +1223,12 @@ def main(argv: list[str] | None = None) -> None:
             )
     elif args.command == "link-surveys":
         with connect(args.db) as con:
+            metadatabase = args.metadatabase or stored_metadatabase(con)
+            if metadatabase is None:
+                sys.exit("No metadatabase given and none stored; pass --metadatabase.")
             result = link_surveys(
                 con,
-                args.metadatabase,
+                metadatabase,
                 platforms=args.platform,
                 only_missing=not args.all,
                 tolerance_hours=args.survey_tolerance_hours,
