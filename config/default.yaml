@@ -25,7 +25,7 @@ environment:
 
 
 calibration:        # 28.55 for Sailor 2, 29.03 for Sailor 1
-  gain_correction: 28.55
+  gain_correction: 29.03
   equivalent_beam_angle: -21
 
 surface:

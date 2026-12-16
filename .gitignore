@@ -2,7 +2,7 @@
 __pycache__/
 *.py[cod]
 *$py.class
-Runcode.txt
+*Runcode.md
 
 # Virtual environments
 .venv/
